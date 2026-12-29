@@ -1347,6 +1347,9 @@ struct Drive {
     /// Общий ток левого контроллера, если у правого его нет: держим на полном.
     full: Option<PathBuf>,
     seen: Option<[u8; 2]>,
+    /// Последний известный ток прошивки Алисы до подъёма к 255, чтобы вернуть его при сдаче дисплея.
+    saved: Option<[u8; 2]>,
+    last_alice: Option<bool>,
     checked: Option<Instant>,
     written: Option<Instant>,
 }
@@ -1358,13 +1361,33 @@ impl Drive {
         // Без своего общего тока правый контроллер всегда на полном, а левый прошивка держит на 160 из 255 (#361).
         let gcc = chips.map(|chip| chip.join("gcc"));
         let full = (gcc[0].is_file() && !gcc[1].is_file()).then(|| gcc[0].clone());
-        paths.iter().all(|p| p.is_file()).then_some(Self { paths, full, seen: None, checked: None, written: None })
+        paths.iter().all(|p| p.is_file()).then_some(Self {
+            paths,
+            full,
+            seen: None,
+            saved: None,
+            last_alice: None,
+            checked: None,
+            written: None,
+        })
+    }
+
+    fn restore(&mut self) {
+        if let Some(prev) = self.saved.take() {
+            for (path, level) in self.paths.iter().zip(prev) {
+                let _ = fs::write(path, level.to_string());
+            }
+            self.seen = Some(prev);
+        }
+        self.last_alice = None;
     }
 
     fn balance(&mut self, alice: bool, now: Instant) {
-        if self.checked.is_some_and(|at| now.saturating_duration_since(at) < DRIVE_CHECK) {
+        let owner_changed = self.last_alice != Some(alice);
+        if !owner_changed && self.checked.is_some_and(|at| now.saturating_duration_since(at) < DRIVE_CHECK) {
             return;
         }
+        self.last_alice = Some(alice);
         self.checked = Some(now);
         let read = |p: &PathBuf| fs::read_to_string(p).ok()?.trim().parse::<u8>().ok();
         if let Some(full) = &self.full
@@ -1374,6 +1397,23 @@ impl Drive {
         }
         let (Some(first), Some(second)) = (read(&self.paths[0]), read(&self.paths[1])) else { return };
         let levels = [first, second];
+        if !alice {
+            if levels != [u8::MAX; 2] {
+                let hw = levels[0].min(levels[1]);
+                self.saved = Some([hw, hw]);
+            }
+        } else if owner_changed && levels == [u8::MAX; 2]
+            && let Some(prev) = self.saved.take()
+        {
+            self.seen = Some(prev);
+            self.written = Some(now);
+            for (path, level) in self.paths.iter().zip(prev) {
+                let _ = fs::write(path, level.to_string());
+            }
+            return;
+        } else {
+            self.saved = None;
+        }
         let level = drive_level(self.seen, levels, alice);
         let levels = level.map_or(levels, |v| [v; 2]);
         self.seen = Some(levels);
@@ -1588,6 +1628,9 @@ impl Display {
 
     pub fn restore(&mut self) {
         self.live = None;
+        if let Some(drive) = &mut self.drive {
+            drive.restore();
+        }
         if let Some(saved) = self.saved.take() {
             let values = self.channels.iter().zip(saved)
                 .filter_map(|(path, value)| Some((path.as_ref()?, value?)));
@@ -1742,7 +1785,7 @@ pub(crate) mod tests {
         Display {
             channels, sync: vec![dir.join("sync-a"), dir.join("sync-b")],
             current: None, saved: None, live: None, last_frame: None, dim: 1.0,
-            drive: Some(Drive { paths: [dir.join("current-a"), dir.join("current-b")], full: None, seen: None, checked: None, written: None }),
+            drive: Some(Drive { paths: [dir.join("current-a"), dir.join("current-b")], full: None, seen: None, saved: None, last_alice: None, checked: None, written: None }),
         }
     }
 
@@ -1779,8 +1822,22 @@ pub(crate) mod tests {
         assert_eq!(fs::read_to_string(&a).unwrap(), "90\n");
         d.balance(true, t0 + Duration::from_millis(11_200));
         assert_eq!(fs::read_to_string(&a).unwrap(), "90");
-        d.balance(false, t0 + Duration::from_millis(12_300));
+        // Переход владения дисплеем к Джарвису поднимает current до 255 сразу, не дожидаясь DRIVE_CHECK.
+        d.balance(false, t0 + Duration::from_millis(11_300));
         assert_eq!(both(), [255, 255]);
+        // Если прошивка снова уронила оба контроллера при владении Джарвиса, через секунду возвращаем 255.
+        fs::write(&a, "6").unwrap();
+        fs::write(&b, "6").unwrap();
+        d.balance(false, t0 + Duration::from_millis(12_400));
+        assert_eq!(both(), [255, 255]);
+        // При возврате управления Алисе (таймер Алисы) восстанавливаем её последний ток [6, 6].
+        d.balance(true, t0 + Duration::from_millis(12_500));
+        assert_eq!(both(), [6, 6]);
+        // При завершении процесса restore() также возвращает сохранённый ток прошивки.
+        d.balance(false, t0 + Duration::from_millis(12_600));
+        assert_eq!(both(), [255, 255]);
+        d.restore();
+        assert_eq!(both(), [6, 6]);
         fs::remove_dir_all(dir).unwrap();
     }
 
