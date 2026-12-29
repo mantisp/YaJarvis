@@ -121,11 +121,11 @@ impl Detector {
         self.near_wake = None;
 
         if let Some((oww, slots)) = &mut self.multi_oww {
-            let default_slot = slots.iter().position(|slot| slot.is_default);
-            let hit = match default_slot.zip(tuning) {
-                Some(setting) => oww.feed_with_tuning(pcm, Some(setting)),
-                None => oww.feed(pcm),
-            };
+            let primary_slot = slots
+                .iter()
+                .position(|slot| slot.is_default)
+                .or_else(|| (!slots.is_empty()).then_some(0));
+            let hit = oww.feed_all_with_tuning(pcm, tuning);
             if let Some((idx, prob)) = hit
                 && let Some(slot) = slots.get(idx)
             {
@@ -138,7 +138,7 @@ impl Detector {
                 });
             }
             max_p = max_p.max(oww.last_prob());
-            if let Some(idx) = default_slot {
+            if let Some(idx) = primary_slot {
                 default_p = oww.head_last_prob(idx);
                 self.near_wake = oww.head_near_wake(idx);
             }
@@ -146,14 +146,10 @@ impl Detector {
 
         let mut kws_hit: Option<(usize, WakeHit)> = None;
         for (idx, (kws, slot)) in self.extra_kws.iter_mut().enumerate() {
-            let hit = if slot.is_default {
-                kws.feed_with_tuning(pcm, tuning)
-            } else {
-                kws.feed(pcm)
-            };
+            let hit = kws.feed_with_tuning(pcm, tuning);
             let lp = kws.last_prob();
             max_p = max_p.max(lp);
-            if slot.is_default {
+            if slot.is_default || self.multi_oww.is_none() && idx == 0 {
                 default_p = default_p.max(lp);
                 if let Some(score) = kws.near_wake() {
                     self.near_wake = Some(score);
