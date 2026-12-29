@@ -111,7 +111,7 @@ pub async fn hardware(State(app): State<App>) -> Response {
                     "secondary_online":!muted && !eng.mic.is_external_override() && crate::audio::multi().online(),
                     "last_peak":eng.listener.peaks().into_iter().max_by_key(|peak| peak.at_ms)},
             "talking":eng.talking(), "playing":eng.music.playing(), "paused":eng.music.paused_recently(),
-            "lights":{"brightness":s.led.brightness, "auto":s.led.auto_brightness,
+            "lights":{"brightness":s.led.brightness, "auto":s.led.auto_brightness, "auto_min":s.led.auto_brightness_min,
                       "clock":s.modes.clock, "clock_brightness":s.modes.brightness,
                       "music_mode":s.led.music_mode, "music_display":s.led.music_display, "music_brightness":s.led.music_brightness,
                       "night":s.is_night(),"quiet":s.dnd(), "hardware":eng.leds.hardware_status(),

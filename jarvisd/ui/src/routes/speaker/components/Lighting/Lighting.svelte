@@ -47,6 +47,7 @@
   ];
   const lamps = [["night", "Ночник"], ["lava", "Лава-лампа"], ["candle", "Свеча"]];
   const percent = (value) => value + "%";
+  const autoMinLabel = (value) => (value === 0 ? "По умолчанию" : value + "%");
 </script>
 
 <script>
@@ -82,6 +83,7 @@
   let eyeStyle = $state(eyeStyles.some(([id]) => id === led.eye_style) ? led.eye_style : "small");
   let moodsOn = $state(led.moods !== false);
   let autoBrightness = $state(led.auto_brightness !== false);
+  let autoBrightnessMin = $state(Number(led.auto_brightness_min) || 0);
   let aliceAnimations = $state(led.alice_animations !== false);
   let withAlice = $derived(!S.settings.standalone_no_alice);
   let lamp = $state(null);
@@ -175,6 +177,14 @@
         onchange={(next) => toggle(next, "auto_brightness", (v) => autoBrightness = v)} />
       <small>{#if autoBrightness}{ambient ? `${ambient.lux.toLocaleString("ru-RU", {maximumFractionDigits: 1})} лк · ${ambient.percent < 1 ? "минимальная яркость" : "яркость " + ambient.percent + "%"}` : "Нет показаний датчика"}{". "}{/if}{station2 ? "Подсветка подстраивается под освещение." : "Часы и подсветка подстраиваются под освещение."}</small>
     </div>
+    {#if autoBrightness}
+      <div class="f">
+        <label for="led-auto-brightness-min">Минимум автояркости</label>
+        <SettingRange id="led-auto-brightness-min" label="Минимум автояркости" min={0} max={100} step={5} value={autoBrightnessMin} format={autoMinLabel} disabled={!!saving}
+          onchange={(value) => change("auto_brightness_min", { auto_brightness_min: value }, () => autoBrightnessMin = value)} />
+        <small>Не даёт автояркости опускаться ниже заданного порога в темноте. «По умолчанию» — стандартный предел колонки.</small>
+      </div>
+    {/if}
   {/if}
 {/snippet}
 

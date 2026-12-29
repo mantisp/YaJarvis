@@ -245,6 +245,12 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                 out[k]["music_brightness"] = value.into();
                 updated = true;
             }
+            if let Some(value) = obj.get("auto_brightness_min") {
+                let value = value.as_i64().filter(|v| *v == 0 || (5..=100).contains(v))
+                    .ok_or_else(|| invalid("Минимум автояркости — 0 (по умолчанию) или от 5 до 100"))?;
+                out[k]["auto_brightness_min"] = value.into();
+                updated = true;
+            }
             if let Some(value) = obj.get("alice_preset") {
                 let preset: crate::settings::AliceSpectrum = serde_json::from_value(value.clone())
                     .map_err(|_| invalid("Неизвестный эффект подсветки Алисы"))?;
@@ -940,6 +946,15 @@ mod tests {
         assert_eq!(s.led.style, "system");
         assert!(patch_settings(&mut s, &json!({"led":{"style":"unknown"}})).is_err());
         assert_eq!(s.led.style, "system");
+
+        patch_settings(&mut s, &json!({"led":{"auto_brightness_min":35}})).unwrap();
+        assert_eq!(s.led.auto_brightness_min, 35);
+        patch_settings(&mut s, &json!({"led":{"auto_brightness_min":0}})).unwrap();
+        assert_eq!(s.led.auto_brightness_min, 0);
+        for bad in [json!(-5), json!(4), json!(101), json!("30")] {
+            assert!(patch_settings(&mut s, &json!({"led":{"auto_brightness_min":bad}})).is_err());
+        }
+        assert_eq!(s.led.auto_brightness_min, 0);
     }
 
     #[test]
