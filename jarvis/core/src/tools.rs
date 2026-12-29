@@ -1395,10 +1395,15 @@ impl Tools {
                 p.id.clear();
                 p.prompt.clear();
             }
-            let instr = if p.prompt.trim().is_empty() {
+            let prompt_text = if p.prompt.trim().is_empty() {
+                String::new()
+            } else {
+                s.prompt_text(p.prompt.trim())
+            };
+            let instr = if prompt_text.trim().is_empty() {
                 "Отвечай кратко и по-русски."
             } else {
-                p.prompt.trim()
+                prompt_text.trim()
             };
             let pool = self.gemini_pool.get().cloned();
             return match tokio::time::timeout(
