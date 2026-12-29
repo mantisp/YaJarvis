@@ -22,7 +22,7 @@ const THRESHOLD: f32 = 0.72;
 // acoustic-path interval relative to the AEC delay estimate. A distant peak
 // can be coincidental periodic similarity (two people with similar pitch).
 fn plausible_peak(score: f32, lag_ms: f32, aec_delay_ms: i32, dsp_delay_ms: f32) -> bool {
-    if aec_delay_ms < 0 || aec_delay_ms > 250 {
+    if aec_delay_ms < 0 || aec_delay_ms > 350 {
         return false;
     }
     let modeled = aec_delay_ms as f32 + dsp_delay_ms;
@@ -75,7 +75,7 @@ impl RenderCoherence {
     /// *positive* echo evidence, not proof of near-end speech when absent.
     pub(crate) fn likely_distorted_echo(&mut self, aec_delay_ms: i32, dsp_delay_ms: f32) -> bool {
         if self.capture.len() != FP_HISTORY || self.render.len() < FP_HISTORY
-            || !(0..=250).contains(&aec_delay_ms) {
+            || !(0..=350).contains(&aec_delay_ms) {
             return false;
         }
         let capture=self.capture.make_contiguous();
@@ -385,6 +385,9 @@ mod tests {
         assert!(!plausible_peak(0.830, 169.75, 28, 14.));
         assert!(!plausible_peak(0.47, 47., 24, 14.));
         assert!(!plausible_peak(0.9, 47., -1, 14.));
+        // На Станции Миди реальная задержка AEC достигает 248–288 мс.
+        assert!(plausible_peak(0.85, 302., 288, 14.));
+        assert!(!plausible_peak(0.85, 380., 360, 14.));
         let mut no_reference = RenderCoherence::default();
         assert!(!no_reference.likely_echo(24, 14.));
     }
