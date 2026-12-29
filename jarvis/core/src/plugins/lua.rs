@@ -367,13 +367,18 @@ impl Vm {
     fn budget(&self) {
         self.budget_for(20);
     }
-    fn tick(&self) {
+    fn tick(&self, stopped: &AtomicBool) {
         for (id, function) in api::due(&self.timers) {
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
             self.budget();
             if let Err(e) = function.call::<()>(()) {
                 self.ring.release();
                 self.timers.lock().unwrap().remove(&id);
-                log::info!("таймер Lua: {}", super::clip(&e.to_string(), 200));
+                if !stopped.load(Ordering::Relaxed) {
+                    log::info!("таймер Lua: {}", super::clip(&e.to_string(), 200));
+                }
             }
         }
     }
@@ -539,7 +544,7 @@ impl Script {
                     return;
                 }
                 while !stop.load(Ordering::Relaxed) {
-                    vm.tick();
+                    vm.tick(&stop);
                     let next = api::next_at(&vm.timers);
                     let req = match runtime.block_on(async {
                         match next {
