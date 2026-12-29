@@ -135,6 +135,7 @@ fn own_level_holds(own: &OwnLevel, pct: Option<i64>, stamp: &str) -> bool {
 
 static VOL: LazyLock<Mutex<Vol>> = LazyLock::new(Mutex::default);
 static LIVE_VOL: LazyLock<Mutex<Option<(f64, Instant)>>> = LazyLock::new(Mutex::default);
+static LIVE_VOL_CONNECTED: AtomicBool = AtomicBool::new(false);
 
 // Штатный распознаватель Алисы может услышать то же «тише»/«громче» чуть раньше
 // или позже spotcmd. Ждём его след в журнале, прежде чем отправлять свой запрос:
@@ -528,12 +529,20 @@ pub fn update_live_volume(level_0_10: f64) {
     }
 }
 
+pub fn set_live_volume_connected(connected: bool) {
+    LIVE_VOL_CONNECTED.store(connected, Ordering::Relaxed);
+    if !connected {
+        *LIVE_VOL.lock().unwrap() = None;
+    }
+}
+
 fn live_volume() -> Option<f64> {
+    let connected = LIVE_VOL_CONNECTED.load(Ordering::Relaxed);
     LIVE_VOL
         .lock()
         .unwrap()
         .as_ref()
-        .filter(|(_, at)| at.elapsed() < Duration::from_secs(15))
+        .filter(|(_, at)| connected || at.elapsed() < Duration::from_secs(15))
         .map(|(v, _)| *v)
 }
 
@@ -690,24 +699,42 @@ fn last_volume_in(path: &str) -> (Option<f64>, String) {
     parse_volume_line(&String::from_utf8_lossy(&buf))
 }
 
-/// Последняя строка «Changed volume to X» (ищем с конца, без регулярки): уровень 0..10 с половинками и время строки.
+/// Последняя строка уровня громкости в журналах Алисы (ищем с конца, без регулярки):
+/// поддерживает «Changed volume to 0.7» (0..1), «Volume to draw 20» (0..100, Миди factory-7)
+/// и «VQE changed volume to 2» (0..10, Миди factory-7).
 pub fn parse_volume_line(b: &str) -> (Option<f64>, String) {
-    let Some(i) = b.rfind(MARKER) else { return (None, String::new()) };
-    let num = &b[i + MARKER.len()..];
-    let num = &num[..num.find(['\r', '\n', ' ']).unwrap_or(num.len())];
-    let Ok(v) = num.parse::<f64>() else { return (None, String::new()) };
-    if !(0.0..=1.001).contains(&v) {
-        return (None, String::new());
+    const DRAW_MARKER: &str = "Volume to draw ";
+    const VQE_MARKER: &str = "VQE changed volume to ";
+    let extract_stamp = |pos: usize| {
+        let line = &b[b[..pos].rfind('\n').map_or(0, |j| j + 1)..pos];
+        line.split('[')
+            .filter_map(|s| s.split(']').next())
+            .find(|s| s.len() >= 19 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b' ' && s[..4].bytes().all(|c| c.is_ascii_digit()))
+            .unwrap_or("")
+            .to_string()
+    };
+    let parse_at = |marker: &str, max_raw: f64, scale: f64| -> Option<(usize, f64)> {
+        let i = b.rfind(marker)?;
+        let num = &b[i + marker.len()..];
+        let num = &num[..num.find(['\r', '\n', ' ', ',', ']']).unwrap_or(num.len())];
+        let v = num.parse::<f64>().ok()?;
+        if !(0.0..=max_raw).contains(&v) {
+            return None;
+        }
+        Some((i, ((v * scale) * 2.0).round() / 2.0))
+    };
+    let best = [
+        parse_at(MARKER, 1.001, 10.0),
+        parse_at(DRAW_MARKER, 100.1, 0.1),
+        parse_at(VQE_MARKER, 10.01, 1.0),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|(pos, _)| *pos);
+    match best {
+        Some((pos, level)) => (Some(level), extract_stamp(pos)),
+        None => (None, String::new()),
     }
-    let line = &b[b[..i].rfind('\n').map_or(0, |j| j + 1)..i];
-    // метка вида [2026-11-17 03:14:57.123]
-    let stamp = line
-        .split('[')
-        .filter_map(|s| s.split(']').next())
-        .find(|s| s.len() >= 19 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b' ' && s[..4].bytes().all(|c| c.is_ascii_digit()))
-        .unwrap_or("")
-        .to_string();
-    (Some((v * 20.0).round() / 2.0), stamp) // 0.55 → 5.5
 }
 
 fn parse_mini1_arg(arg: &str) -> Result<String, String> {
@@ -1787,10 +1814,16 @@ fn worker() {
             return;
         }
         let mut changed = false;
-        // до 2 с: журнал — каждые 50 мс, Master — раз в 250 мс, если журнал молчит
+        // до 2 с: live/журнал — каждые 50 мс, Master — раз в 250 мс, если журнал молчит
+        let live0 = live_volume();
         for j in 0..40 {
             std::thread::sleep(Duration::from_millis(50));
-            if let (Some(v), stamp) = alice_volume_log()
+            if let Some(lv) = live_volume()
+                && live0.is_none_or(|l0| (lv - l0).abs() >= 0.25)
+            {
+                cur = lv;
+                changed = true;
+            } else if let (Some(v), stamp) = alice_volume_log()
                 && stamp != stamp0
             {
                 cur = v;
@@ -1811,6 +1844,7 @@ fn worker() {
             log::info!("громкость: шаг «{word}» не сработал — прошу у Алисы «громкость {lvl}»");
             let (_, fb_stamp0) = alice_volume_log();
             let fb_pct0 = master_percent();
+            let fb_live0 = live_volume();
             if let Err(e) = alice::text(&format!("громкость {lvl}"), true) {
                 log::info!("громкость: {e}");
                 if crate::mini1::has_master() {
@@ -1820,26 +1854,36 @@ fn worker() {
                 }
                 return;
             }
-            if crate::mini1::has_master() {
-                let target_pct = direct_master_pct(lvl);
-                let (mut log_changed, mut master_changed) = (false, fb_pct0 == Some(target_pct));
-                for _ in 0..15 {
-                    std::thread::sleep(Duration::from_millis(100));
-                    if alice_volume_log().1 != fb_stamp0 {
-                        log_changed = true;
-                        break;
-                    }
-                    if let (Some(p), Some(p0)) = (master_percent(), fb_pct0)
-                        && p != p0
-                    {
-                        master_changed = true;
-                        break;
-                    }
+            let target_pct = direct_master_pct(lvl);
+            let (mut log_changed, mut master_changed) = (false, fb_pct0 == Some(target_pct));
+            for _ in 0..15 {
+                std::thread::sleep(Duration::from_millis(100));
+                if let Some(lv) = live_volume()
+                    && fb_live0.is_none_or(|l0| (lv - l0).abs() >= 0.25)
+                {
+                    log_changed = true;
+                    break;
                 }
+                if alice_volume_log().1 != fb_stamp0 {
+                    log_changed = true;
+                    break;
+                }
+                if let (Some(p), Some(p0)) = (master_percent(), fb_pct0)
+                    && p != p0
+                {
+                    master_changed = true;
+                    break;
+                }
+            }
+            if crate::mini1::has_master() {
                 if should_fallback_mini1_direct(true, log_changed, master_changed) {
                     finish_with(mini1_direct_fallback(lvl));
                     return;
                 }
+            } else if !log_changed && !master_changed {
+                // Не записываем ложный v.own, если Алиса не подтвердила смену громкости.
+                finish_with(Err("Алиса не подтвердила смену громкости".into()));
+                return;
             }
             finish();
             return;
@@ -1900,7 +1944,7 @@ pub fn speaker_level() -> f64 {
             let p = master_percent();
             let mut v = VOL.lock().unwrap();
             if let Some(p) = p {
-                v.pct = Some(p as f64 / 10.0);
+                v.pct = Some(master_level_from_pct(p));
             }
             v.pct_at = Some(Instant::now());
             v.pct_busy = false;
@@ -2202,6 +2246,12 @@ pcm.dmix_spk {
         assert_eq!(v, Some(5.5));
         assert_eq!(stamp, "2026-11-17 03:14:57.123");
         assert_eq!(parse_volume_line("Changed volume to 1.7\n").0, None);
+        // Миди factory-7: «VQE changed volume to N» и «Volume to draw N*10».
+        let f7 = "[18180:18360] [2026-12-29 21:52:28.428] [vqe] [info] VQE changed volume to 2\n\
+                  [18180:18317] [2026-12-29 21:52:28.428] [info] Volume to draw 25\n";
+        assert_eq!(parse_volume_line(f7), (Some(2.5), "2026-12-29 21:52:28.428".into()));
+        let f7_vqe = "[18180:18360] [2026-12-29 21:52:28.428] [vqe] [info] VQE changed volume to 6\n";
+        assert_eq!(parse_volume_line(f7_vqe), (Some(6.0), "2026-12-29 21:52:28.428".into()));
         assert!((voice_trim(3.0) - 1.0).abs() < 1e-9 && voice_trim(10.0) < 0.2);
     }
 

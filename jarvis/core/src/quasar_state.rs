@@ -197,7 +197,12 @@ pub fn parse_stereo_volume_frame(frame: &[u8]) -> Option<(f64, bool)> {
 }
 
 #[cfg(unix)]
-fn watch_port(name: &'static str, port: u16, on_frame: impl Fn(&[u8]) + Send + 'static) {
+fn watch_port(
+    name: &'static str,
+    port: u16,
+    on_connected: impl Fn(bool) + Send + 'static,
+    on_frame: impl Fn(&[u8]) + Send + 'static,
+) {
     const MAX_FRAME: usize = 256 << 10;
     std::thread::Builder::new()
         .name(name.into())
@@ -208,6 +213,7 @@ fn watch_port(name: &'static str, port: u16, on_frame: impl Fn(&[u8]) + Send + '
                     std::thread::sleep(Duration::from_secs(5));
                     continue;
                 };
+                on_connected(true);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
                 let mut len_buf = [0u8; 4];
                 loop {
@@ -228,6 +234,7 @@ fn watch_port(name: &'static str, port: u16, on_frame: impl Fn(&[u8]) + Send + '
                     }
                     on_frame(&buf);
                 }
+                on_connected(false);
                 std::thread::sleep(Duration::from_secs(3));
             }
         })
@@ -239,16 +246,21 @@ pub fn spawn(music: Arc<Music>) {
     {
         let cfg = std::fs::read_to_string("/system/vendor/quasar/quasar.cfg").unwrap_or_default();
         let (iohub_port, stereo_port) = ports_from_cfg(&cfg);
-        watch_port("quasar-iohub", iohub_port, move |frame| {
+        watch_port("quasar-iohub", iohub_port, |_| {}, move |frame| {
             if let Some((id, track)) = parse_iohub_frame(frame) {
                 music.alice.lock().unwrap().apply_iohub_meta(&id, track);
             }
         });
-        watch_port("quasar-vol", stereo_port, |frame| {
-            if let Some((lvl, _muted)) = parse_stereo_volume_frame(frame) {
-                crate::speakervol::update_live_volume(lvl);
-            }
-        });
+        watch_port(
+            "quasar-vol",
+            stereo_port,
+            crate::speakervol::set_live_volume_connected,
+            |frame| {
+                if let Some((lvl, _muted)) = parse_stereo_volume_frame(frame) {
+                    crate::speakervol::update_live_volume(lvl);
+                }
+            },
+        );
     }
     #[cfg(not(unix))]
     let _ = music;
