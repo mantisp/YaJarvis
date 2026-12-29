@@ -126,12 +126,16 @@ impl FirmwareEcho {
     const LEAK_RMS: f32 = 24.0;
 
     fn percentile(levels: &VecDeque<f32>, share: usize) -> f32 {
-        let mut sorted: Vec<f32> = levels.iter().copied().collect();
-        if sorted.is_empty() {
+        let n = levels.len().min(Self::KEEP);
+        if n == 0 {
             return 0.0;
         }
-        let at = (sorted.len() * share / 100).min(sorted.len() - 1);
-        *sorted.select_nth_unstable_by(at, f32::total_cmp).1
+        let mut sorted = [0.0f32; Self::KEEP];
+        for (dst, &src) in sorted[..n].iter_mut().zip(levels.iter()) {
+            *dst = src;
+        }
+        let at = (n * share / 100).min(n - 1);
+        *sorted[..n].select_nth_unstable_by(at, f32::total_cmp).1
     }
 
     fn keep(levels: &mut VecDeque<f32>, level: f32, limit: usize) {
@@ -312,9 +316,8 @@ impl VoiceProcessor {
 
     fn feed_render_frame_to_aec3(&mut self, frame: &[f32; FRAME_SAMPLES]) {
         for sub in frame.chunks_exact(SUB_FRAME) {
-            let view = vec![vec![sub]];
             self.render_blocker
-                .insert_sub_frame_and_extract_block(&view, &mut self.render_block);
+                .insert_sub_frame_and_extract_block(&[vec![sub]], &mut self.render_block);
             self.aec3.buffer_render(&self.render_block);
             if self.render_blocker.is_block_available() {
                 self.render_blocker.extract_block(&mut self.render_block);
