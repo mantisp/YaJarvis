@@ -433,6 +433,7 @@ impl Updater {
                 }
                 file.flush().await.map_err(|e| e.to_string())?;
                 drop(file);
+                let (digest, image) = self.validate_binary(&path, Some(&candidate), module).await?;
                 if module.is_none()
                     && (std::env::var_os("JARVIS_READY_PATH").is_some()
                         || self.data.join("jarvisd.sh").is_file())
@@ -471,7 +472,7 @@ impl Updater {
                         self.update_script_companion("jarvisd.sh", sh_url, sh_digest).await;
                     }
                 }
-                self.stage(&path, Some(&candidate), module).await
+                self.stage_verified(&path, digest, image, module).await
             }
             .await;
             let _ = tokio::fs::remove_file(path).await;
@@ -527,12 +528,12 @@ impl Updater {
         Err("Сначала обновите службу запуска установщиком".into())
     }
 
-    async fn stage(
+    async fn validate_binary(
         &self,
         path: &Path,
         official: Option<&Candidate>,
         module: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(String, Image), String> {
         let digest = jarvis_station::sha256(path).map_err(|e| e.to_string())?;
         if official.is_some_and(|candidate| candidate.digest != digest) {
             return Err("Контрольная сумма не совпала".into());
@@ -549,6 +550,40 @@ impl Updater {
                 || !same_modules(&candidate.image.modules, &image.modules)
             {
                 return Err("Сборка отличается от каталога релиза".into());
+            }
+        }
+        if !same_modules(&expected, &image.modules) {
+            return Err(
+                "Загруженная сборка должна содержать ровно установленные и выбранные Rust-модули"
+                    .into(),
+            );
+        }
+        Ok((digest, image))
+    }
+
+    async fn stage(
+        &self,
+        path: &Path,
+        official: Option<&Candidate>,
+        module: Option<&str>,
+    ) -> Result<(), String> {
+        let (digest, image) = self.validate_binary(path, official, module).await?;
+        self.stage_verified(path, digest, image, module).await
+    }
+
+    async fn stage_verified(
+        &self,
+        path: &Path,
+        digest: String,
+        image: Image,
+        module: Option<&str>,
+    ) -> Result<(), String> {
+        // Повторно сверяем состав установленных Rust-модулей после загрузки вспомогательных файлов:
+        // за время скачивания пользователь мог удалить модуль через веб-панель.
+        let mut expected = self.required();
+        if let Some(id) = module {
+            if !expected.iter().any(|m| m == id) {
+                expected.push(id.to_owned());
             }
         }
         if !same_modules(&expected, &image.modules) {

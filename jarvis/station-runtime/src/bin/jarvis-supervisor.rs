@@ -218,6 +218,12 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
                             eprintln!("jarvis-supervisor: отметка обновления осталась ({error})");
                         }
                         probation = Some((Instant::now(), 0));
+                    } else if STOP.load(Ordering::Relaxed) {
+                        // Внешняя остановка/перезагрузка во время старта — не откат валидного обновления.
+                        terminate(child);
+                        remove(&runtime.join("jarvisd.pid"))?;
+                        remove(&port_file)?;
+                        break;
                     } else {
                         terminate(child);
                         rollback(data, "Новая сборка не прошла проверку запуска")?;
