@@ -660,6 +660,20 @@ pub(crate) fn alice_owns_clock() -> bool {
     present() && std::fs::read_to_string(CLOCK_SETTINGS).map_or(true, |raw| firmware_clock_on(&raw))
 }
 
+/// То же с 2-секундным кэшем без побочной отправки команды выключения часов.
+pub(crate) fn alice_owns_clock_cached() -> bool {
+    static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, owns)) = *cache
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return owns;
+    }
+    let owns = alice_owns_clock();
+    *cache = Some((Instant::now(), owns));
+    owns
+}
+
 /// Кольцо рисует сама Алиса (настройка «Стандартные анимации»). Читает подсветка музыки.
 static DRAWS_RING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

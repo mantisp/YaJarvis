@@ -1050,6 +1050,8 @@ pub fn release_for_exit() {
     }
     // При остановке процесса затухание может ещё идти, хотя режим уже Off.
     if let Some(panel) = &mut st.station2 { panel.release(); }
+    st.restore_midi();
+    if let Some(display) = &mut st.midi.display { display.restore(); }
     // Замок не отпускаем: поток подсветки не должен успеть нарисовать ещё один кадр.
     std::mem::forget(st);
 }
@@ -2595,9 +2597,12 @@ impl St {
         if let Some(display) = &mut self.midi.display {
             display.set_dim(self.dim);
             let alice = crate::alice::present();
-            display.balance(alice, Instant::now());
             // Алису выключили посреди отсчёта: её таймера на дисплее больше нет.
             self.midi.alice_timer &= alice;
+            // Держим аппаратный ток на 255, когда часами управляет сам Джарвис (иначе автояркость
+            // Алисы опускает current до 5–6 поверх нашего PWM-диммирования — двойное затемнение).
+            let alice_display = alice && (self.midi.alice_timer || crate::alice::alice_owns_clock_cached());
+            display.balance(alice_display, Instant::now());
         }
         // Один снимок спектра на кадр: экран и подсветка не должны дважды обновлять Meter.
         let orion_sound = (self.orion_music() && self.mode == Mode::Off)

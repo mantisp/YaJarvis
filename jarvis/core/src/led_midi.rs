@@ -1218,6 +1218,7 @@ struct Drive {
     /// Общий ток левого контроллера, если у правого его нет: держим на полном.
     full: Option<PathBuf>,
     seen: Option<[u8; 2]>,
+    last_alice: Option<bool>,
     checked: Option<Instant>,
     written: Option<Instant>,
 }
@@ -1229,13 +1230,22 @@ impl Drive {
         // Без своего общего тока правый контроллер всегда на полном, а левый прошивка держит на 160 из 255 (#361).
         let gcc = chips.map(|chip| chip.join("gcc"));
         let full = (gcc[0].is_file() && !gcc[1].is_file()).then(|| gcc[0].clone());
-        paths.iter().all(|p| p.is_file()).then_some(Self { paths, full, seen: None, checked: None, written: None })
+        paths.iter().all(|p| p.is_file()).then_some(Self {
+            paths,
+            full,
+            seen: None,
+            last_alice: None,
+            checked: None,
+            written: None,
+        })
     }
 
     fn balance(&mut self, alice: bool, now: Instant) {
-        if self.checked.is_some_and(|at| now.saturating_duration_since(at) < DRIVE_CHECK) {
+        let owner_changed = self.last_alice != Some(alice);
+        if !owner_changed && self.checked.is_some_and(|at| now.saturating_duration_since(at) < DRIVE_CHECK) {
             return;
         }
+        self.last_alice = Some(alice);
         self.checked = Some(now);
         let read = |p: &PathBuf| fs::read_to_string(p).ok()?.trim().parse::<u8>().ok();
         if let Some(full) = &self.full
@@ -1613,7 +1623,7 @@ pub(crate) mod tests {
         Display {
             channels, sync: vec![dir.join("sync-a"), dir.join("sync-b")],
             current: None, saved: None, live: None, last_frame: None, dim: 1.0,
-            drive: Some(Drive { paths: [dir.join("current-a"), dir.join("current-b")], full: None, seen: None, checked: None, written: None }),
+            drive: Some(Drive { paths: [dir.join("current-a"), dir.join("current-b")], full: None, seen: None, last_alice: None, checked: None, written: None }),
         }
     }
 
@@ -1650,7 +1660,13 @@ pub(crate) mod tests {
         assert_eq!(fs::read_to_string(&a).unwrap(), "90\n");
         d.balance(true, t0 + Duration::from_millis(11_200));
         assert_eq!(fs::read_to_string(&a).unwrap(), "90");
-        d.balance(false, t0 + Duration::from_millis(12_300));
+        // Переход владения дисплеем к Джарвису поднимает current до 255 сразу, не дожидаясь DRIVE_CHECK.
+        d.balance(false, t0 + Duration::from_millis(11_300));
+        assert_eq!(both(), [255, 255]);
+        // Если прошивка снова уронила оба контроллера при владении Джарвиса, через секунду возвращаем 255.
+        fs::write(&a, "6").unwrap();
+        fs::write(&b, "6").unwrap();
+        d.balance(false, t0 + Duration::from_millis(12_400));
         assert_eq!(both(), [255, 255]);
         fs::remove_dir_all(dir).unwrap();
     }
