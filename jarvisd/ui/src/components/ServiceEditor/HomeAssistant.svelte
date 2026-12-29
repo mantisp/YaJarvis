@@ -230,11 +230,17 @@
   async function savePhrase(index, generate = false, force = false) {
     const ph = phrases[index];
     if (!ph || (!generate && !canSavePhrase(ph, index))) return;
+    const values = phraseValues(ph);
+    if (ph.isNew && phrases.some((other, i) => i !== index && !other.isNew && (other.id || "").trim().toLowerCase() === values.id)) {
+      const msg = `Фраза с ID «${values.id}» уже существует`;
+      phrasesErr = msg;
+      toast(msg, true);
+      return;
+    }
     phraseBusy = { ...phraseBusy, [index]: generate ? "gen" : "save" };
     phrasesErr = "";
     try {
-      const values = phraseValues(ph);
-      const res = await api("POST", "/api/ha/phrases", { ...values, generate, force });
+      const res = await api("POST", "/api/ha/phrases", { ...values, generate, force, create_only: Boolean(ph.isNew) });
       openPhrases.add(values.id);
       savedPhrases[index] = JSON.stringify(values);
       ph.isNew = false;
