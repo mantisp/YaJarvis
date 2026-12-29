@@ -182,11 +182,11 @@ static void resolve_alsa_syms(void) {
 
 static int is_voice_process(void) {
     int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 1;
+    if (fd < 0) return 0;
     char buf[1024];
     ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
-    if (n <= 0) return 1;
+    if (n <= 0) return 0;
     buf[n] = '\0';
     const char *name = strrchr(buf, '/');
     if (strcmp(name ? name + 1 : buf, "maind") != 0) return 0;
@@ -297,7 +297,7 @@ static int write_code(unsigned char *at, const unsigned char *bytes, size_t len)
     if (mprotect((void *)from, size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return -1;
     memcpy(at, bytes, len);
     __builtin___clear_cache((char *)at, (char *)at + len);
-    mprotect((void *)from, size, PROT_READ | PROT_EXEC);
+    if (mprotect((void *)from, size, PROT_READ | PROT_EXEC) != 0) return -1;
     return 0;
 }
 
@@ -421,6 +421,10 @@ static void send_multi(void *engine, const float *main_ch, size_t n) {
     if (multi_sock < 0) return;
     /* Три канала слушают не всегда. Адресата нет — две-три секунды не трогаем прошивку зря. */
     if (idle > 0) { idle--; return; }
+    if (access(multi_dest.sun_path, F_OK) != 0) {
+        idle = IDLE_FRAMES;
+        return;
+    }
     const float *bnr = extra_channel(engine, 8, n, &no_bnr);
     const float *raw = extra_channel(engine, 2, n, &no_raw);
     if (!bnr && !raw) return;
@@ -732,6 +736,13 @@ int snd_pcm_hw_params(void *pcm, void *params) {
             }
 
             if (tracked) {
+                /* Инвалидируем прежнюю геометрию до проверки новых параметров, чтобы
+                 * при перенастройке на неподдерживаемый формат readi не читал по старой. */
+                lock_alsa();
+                struct alsa_slot *prev = find_slot_locked(pcm, 0);
+                if (prev) prev->configured = 0;
+                unlock_alsa();
+
                 unsigned int channels = 0, rate = 0;
                 int format = -1, access = -1, dir = 0;
                 int rc_ch = real_get_channels ? real_get_channels(params, &channels) : -1;
