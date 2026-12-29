@@ -957,12 +957,13 @@ pub async fn phrases_upsert(State(app): State<App>, Json(req): Json<UpsertPhrase
     }
 
     let mut cached = None;
+    let mut tts_error: Option<String> = None;
     if req.generate {
         let s_now = app.store.get();
         let (target_prof, _, _) = resolve_phrase_profile(&s_now, &phrase.profile_id);
         match synthesize_and_persist_phrase(&app, &target_prof, &phrase, req.force).await {
             Ok(was_cached) => cached = Some(was_cached),
-            Err(e) => return bad(e),
+            Err(e) => tts_error = Some(e),
         }
     }
 
@@ -974,10 +975,14 @@ pub async fn phrases_upsert(State(app): State<App>, Json(req): Json<UpsertPhrase
         .unwrap_or(&phrase);
     let mut out = json!({
         "ok": true,
+        "saved": true,
         "phrase": phrase_view(&app, &s_after, saved),
     });
     if let Some(was_cached) = cached {
         out["cached"] = json!(was_cached);
+    }
+    if let Some(err) = tts_error {
+        out["tts_error"] = json!(err);
     }
     reply(StatusCode::OK, out)
 }
@@ -1460,6 +1465,30 @@ mod tests {
         assert_eq!(fb.status(), reqwest::StatusCode::OK);
         let fb_json: Value = fb.json().await.unwrap();
         assert_eq!(fb_json["skipped"], "night_mode");
+
+        // Upsert with generate=true when TTS fails still reports saved=true + tts_error
+        // so the UI knows the phrase is persisted and can retry generation without duplicating.
+        let partial = client
+            .post(format!("{base}/api/ha/phrases"))
+            .bearer_auth("bridge-secret-token-1234")
+            .json(&json!({
+                "id": "partial_tts_phrase",
+                "name": "Без ключа TTS",
+                "text": "Проверка частичного сохранения",
+                "profile_id": "p_eleven",
+                "generate": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(partial.status(), reqwest::StatusCode::OK);
+        let partial_json: Value = partial.json().await.unwrap();
+        assert_eq!(partial_json["ok"], true);
+        assert_eq!(partial_json["saved"], true);
+        assert_eq!(partial_json["phrase"]["id"], "partial_tts_phrase");
+        assert_eq!(partial_json["phrase"]["ready"], false);
+        assert!(partial_json["tts_error"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(app.store.get().ha_phrases.iter().any(|p| p.id == "partial_tts_phrase"));
 
         // DELETE removes phrase and unreferenced PCM file
         let del = client
