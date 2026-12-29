@@ -345,6 +345,35 @@ fn session_stuck_silent(
     since_last_voice.unwrap_or(since_ready) >= MAX_SILENT_SESSION
 }
 
+/// Сессия завершилась по обычному таймауту тишины (после REPLY_WAIT_S), но провайдер
+/// принял вопрос пользователя (`user_turns > 0`) и не дал ни ответа, ни вызова инструмента.
+fn idle_without_provider_reply(
+    single_reply_finished: bool,
+    answered: bool,
+    waiting_for_reply: bool,
+    user_turns: usize,
+    delegations: i32,
+    awaiting_tool_reply: bool,
+) -> bool {
+    !single_reply_finished
+        && !answered
+        && !waiting_for_reply
+        && user_turns > 0
+        && delegations == 0
+        && !awaiting_tool_reply
+}
+
+#[test]
+fn idle_without_provider_reply_triggers_fallback_only_for_unanswered_user_turn() {
+    assert!(idle_without_provider_reply(false, false, false, 1, 0, false));
+    assert!(!idle_without_provider_reply(false, true, false, 1, 0, false));
+    assert!(!idle_without_provider_reply(false, false, false, 0, 0, false));
+    assert!(!idle_without_provider_reply(false, false, true, 1, 0, false));
+    assert!(!idle_without_provider_reply(false, false, false, 1, 1, false));
+    assert!(!idle_without_provider_reply(false, false, false, 1, 0, true));
+    assert!(!idle_without_provider_reply(true, false, false, 1, 0, false));
+}
+
 /// Перебивать ответ словом активации только когда колонка реально говорит, после окна сходимости VQE AEC
 /// на начале фразы и с повышенным порогом уверенности (чтобы остаточное эхо первого слова не обрывало ответ).
 fn should_wake_interrupt(
@@ -6170,6 +6199,21 @@ impl Engine {
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));
                 events.ended("error");
+                let user_asked = user_spoke
+                    || x.dialog().heard_input_since(opening_at)
+                    || x.dialog().user_turns() > 0;
+                if !answered && user_asked {
+                    let failure = crate::voice_error::classify(
+                        provider_id,
+                        crate::voice_error::Stage::Stream,
+                        "Модель не ответила на запрос",
+                        None,
+                        false,
+                    );
+                    x.dialog().finish_turn(&failure.detail);
+                    close(&sess);
+                    return Some(failure);
+                }
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -6529,6 +6573,27 @@ impl Engine {
                     log::info!("разговор: один ответ — снова жду слово активации");
                 } else {
                     log::info!("разговор: тишина {idle:.0} с — окончен");
+                }
+                if idle_without_provider_reply(
+                    single_reply_finished,
+                    answered,
+                    waiting_for_reply,
+                    x.dialog().user_turns(),
+                    x.dialog().delegations(),
+                    x.dialog().awaiting_tool_reply(),
+                ) {
+                    log::info!("разговор: провайдер не ответил на запрос — передаю на резерв");
+                    let failure = crate::voice_error::classify(
+                        provider_id,
+                        crate::voice_error::Stage::Stream,
+                        "Модель не ответила на запрос",
+                        None,
+                        false,
+                    );
+                    events.ended("error");
+                    x.dialog().finish_turn(&failure.detail);
+                    close(&sess);
+                    return Some(failure);
                 }
                 if !single_reply_finished && !answered && (!user_spoke || waiting_for_reply) {
                     // На вопрос плагина никто не ответил — вернуться в ожидание без сигнала.
