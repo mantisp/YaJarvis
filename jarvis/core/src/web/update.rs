@@ -95,14 +95,11 @@ pub async fn upload(State(app): State<App>, Query(input): Query<Upload>, data: B
 }
 
 pub fn automatic(app: App) {
-    if !app.updater.can_self_update()
-        || std::env::var_os("JARVIS_NO_AUTOUPDATE").is_some()
-    {
+    if !app.updater.can_self_update() {
         return;
     }
     let data = app.data_dir.clone();
-    // The supervisor keeps the old image until startup is confirmed. Afterwards,
-    // its copy could still contain the machine code of a removed module.
+    // Завершаем испытательный период и возвращаем шифрование секретов даже при JARVIS_NO_AUTOUPDATE.
     if std::env::var_os("JARVIS_READY_PATH").is_some() {
         let (store, plugins) = (app.store.clone(), app.plugins.clone());
         tokio::spawn(async move {
@@ -119,6 +116,9 @@ pub fn automatic(app: App) {
                 .await;
             }
         });
+    }
+    if std::env::var_os("JARVIS_NO_AUTOUPDATE").is_some() {
+        return;
     }
     tokio::spawn(async move {
         use std::time::Duration;
