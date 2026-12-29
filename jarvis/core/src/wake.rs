@@ -121,11 +121,9 @@ impl Detector {
         self.near_wake = None;
 
         if let Some((oww, slots)) = &mut self.multi_oww {
-            let default_slot = slots.iter().position(|slot| slot.is_default);
-            let hit = match default_slot.zip(tuning) {
-                Some(setting) => oww.feed_with_tuning(pcm, Some(setting)),
-                None => oww.feed(pcm),
-            };
+            // Чужое пользовательское слово (is_default == false) не должно подменять default_prob штатного KWS.
+            let primary_slot = primary_oww_slot(slots, !self.extra_kws.is_empty());
+            let hit = oww.feed_all_with_tuning(pcm, tuning);
             if let Some((idx, prob)) = hit
                 && let Some(slot) = slots.get(idx)
             {
@@ -138,7 +136,7 @@ impl Detector {
                 });
             }
             max_p = max_p.max(oww.last_prob());
-            if let Some(idx) = default_slot {
+            if let Some(idx) = primary_slot {
                 default_p = oww.head_last_prob(idx);
                 self.near_wake = oww.head_near_wake(idx);
             }
@@ -146,14 +144,10 @@ impl Detector {
 
         let mut kws_hit: Option<(usize, WakeHit)> = None;
         for (idx, (kws, slot)) in self.extra_kws.iter_mut().enumerate() {
-            let hit = if slot.is_default {
-                kws.feed_with_tuning(pcm, tuning)
-            } else {
-                kws.feed(pcm)
-            };
+            let hit = kws.feed_with_tuning(pcm, tuning);
             let lp = kws.last_prob();
             max_p = max_p.max(lp);
-            if slot.is_default {
+            if slot.is_default || self.multi_oww.is_none() && idx == 0 {
                 default_p = default_p.max(lp);
                 if let Some(score) = kws.near_wake() {
                     self.near_wake = Some(score);
@@ -642,6 +636,14 @@ impl Listener {
     }
 }
 
+/// Выбор слота OWW, чья вероятность и near_wake идут в default_prob (для шёпота и диагностики).
+fn primary_oww_slot(slots: &[WakeSlot], has_extra_kws: bool) -> Option<usize> {
+    slots
+        .iter()
+        .position(|slot| slot.is_default)
+        .or_else(|| (!has_extra_kws && !slots.is_empty()).then_some(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,6 +740,10 @@ mod tests {
         let (_, slots) = mixed.multi_oww.unwrap();
         assert_eq!(slots.len(), 1);
         assert_eq!(slots[0].profile_id.as_deref(), Some("p2"));
+        assert!(!slots[0].is_default);
+        // Неосновной OWW-слот при активном штатном KWS не должен попадать в primary_oww_slot (default_prob).
+        assert_eq!(primary_oww_slot(&slots, true), None);
+        assert_eq!(primary_oww_slot(&slots, false), Some(0));
         assert_eq!(listener.phrases(), vec![DEFAULT_PHRASE.to_string(), "Орион".to_string()]);
         // A bound word and Jarvis are both listening, but only one supplies training audio.
         crate::wake_profiles::select(&dir, &saved.id, &store).unwrap();
