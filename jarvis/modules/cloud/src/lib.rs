@@ -1111,7 +1111,7 @@ fn pick_gemini_probe_model(models_response: &Value) -> String {
         }
         candidates.push(name);
     }
-    for preferred in ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"] {
+    for preferred in ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash-lite"] {
         if candidates.contains(&preferred) {
             return preferred.to_string();
         }
@@ -1126,7 +1126,7 @@ fn pick_gemini_probe_model(models_response: &Value) -> String {
             return name.to_string();
         }
     }
-    "gemini-2.5-flash".to_string()
+    "gemini-3.5-flash-lite".to_string()
 }
 
 #[cfg(feature = "gemini")]

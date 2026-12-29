@@ -302,7 +302,10 @@ fn forward_blocks(lines: &[&str]) -> Vec<(usize, usize)> {
 fn block_zone_name(lines: &[&str], block: (usize, usize)) -> Option<String> {
     for line in &lines[block.0 + 1..block.1] {
         let t = line.trim();
-        let (k, rest) = t.split_once(':')?;
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let Some((k, rest)) = t.split_once(':') else { continue };
         if k.trim() != "name" {
             continue;
         }
@@ -2061,5 +2064,12 @@ forward-zone:
             ["resolver", "setnetdns", "100", "lan", "1.1.1.1", "8.8.8.8"]
         );
         assert!(parse_android_dumpsys("Active default network: 100\n").is_none());
+    }
+
+    #[test]
+    fn root_forward_block_ignores_comments_and_blank_lines() {
+        let conf = "forward-zone:\n  # root forwarder\n\n  name: \".\"\n  forward-addr: 77.88.8.1\n";
+        let lines: Vec<&str> = conf.lines().collect();
+        assert_eq!(root_forward_block(&lines), Some((0, 5)));
     }
 }

@@ -6170,6 +6170,21 @@ impl Engine {
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));
                 events.ended("error");
+                let user_asked = user_spoke
+                    || x.dialog().heard_input_since(opening_at)
+                    || x.dialog().user_turns() > 0;
+                if !answered && user_asked {
+                    let failure = crate::voice_error::classify(
+                        provider_id,
+                        crate::voice_error::Stage::Stream,
+                        "Модель не ответила на запрос",
+                        None,
+                        false,
+                    );
+                    x.dialog().finish_turn(&failure.detail);
+                    close(&sess);
+                    return Some(failure);
+                }
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
