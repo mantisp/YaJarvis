@@ -23,7 +23,7 @@ static uint32_t enc_bl(uintptr_t pc, uintptr_t target) {
     return 0x94000000u | ((uint32_t)delta & 0x03ffffffu);
 }
 
-static int run_synthetic(int with_has_ref, int guard_in_between, int bad_offset) {
+static int run_synthetic(int with_has_ref, int guard_in_between, int bad_offset, int early_ret) {
     static const char skip[] = "\0 Skip TTS timings due to no interruption and command spotters.";
     static const char has_val[] = "\0hasValue()";
     enum { CODE_SIZE = 0x1000, DATA_SIZE = 0x400 };
@@ -55,7 +55,7 @@ static int run_synthetic(int with_has_ref, int guard_in_between, int bad_offset)
     put32(code, call_at - code_base, enc_bl(call_at, getval));
 
     /* getValue: stp; mov; bl verify; ldr s0, [x0]; ldp; ret */
-    put32(code, getval + 0x00 - code_base, 0xa9bf7bfdu);
+    put32(code, getval + 0x00 - code_base, early_ret ? 0xd65f03c0u : 0xa9bf7bfdu);
     put32(code, getval + 0x04 - code_base, 0x910003fdu);
     put32(code, getval + 0x08 - code_base, enc_bl(getval + 0x08, verify));
     put32(code, getval + 0x0c - code_base, 0xbd400000u); /* ldr s0, [x0] */
@@ -72,7 +72,7 @@ static int run_synthetic(int with_has_ref, int guard_in_between, int bad_offset)
     struct ff_patch patch;
     enum ff_result fr = ff_find(segs, 2, 1, &patch);
     enum ff_result r = tt_find(segs, 2, 1, &patch);
-    int want_match = with_has_ref && !guard_in_between && !bad_offset;
+    int want_match = with_has_ref && !guard_in_between && !bad_offset && !early_ret;
     int ok = fr == FF_NOT_NEEDED && (want_match
         ? (r == FF_FOUND && patch.vaddr == call_at && patch.len == 4
            && patch.bytes[0] == 0x00 && patch.bytes[1] == 0x00
@@ -84,31 +84,42 @@ static int run_synthetic(int with_has_ref, int guard_in_between, int bad_offset)
 }
 
 int main(int argc, char **argv) {
-    if (!run_synthetic(1, 0, 0) || !run_synthetic(0, 0, 0)
-        || !run_synthetic(1, 1, 0) || !run_synthetic(1, 0, 1)) {
+    if (!run_synthetic(1, 0, 0, 0) || !run_synthetic(0, 0, 0, 0)
+        || !run_synthetic(1, 1, 0, 0) || !run_synthetic(1, 0, 1, 0)
+        || !run_synthetic(1, 0, 0, 1)) {
         puts("tts_timings_fix synthetic: FAIL");
         return 1;
     }
     for (int k = 1; k < argc; k++) {
         FILE *f = fopen(argv[k], "rb");
         if (!f) return 1;
-        fseek(f, 0, SEEK_END);
+        if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 1; }
         long size = ftell(f);
+        if (size < 64) { fclose(f); return 1; }
         rewind(f);
-        unsigned char *d = malloc((size_t)size);
-        if (!d || fread(d, 1, (size_t)size, f) != (size_t)size) return 1;
+        size_t sz = (size_t)size;
+        unsigned char *d = malloc(sz);
+        if (!d || fread(d, 1, sz, f) != sz) { free(d); fclose(f); return 1; }
         fclose(f);
+        if (memcmp(d, "\x7f" "ELF", 4) != 0 || (d[4] != 1 && d[4] != 2)) { free(d); return 1; }
         int a64 = d[4] == 2;
         struct ff_seg segs[8];
         int n = 0;
-        uint32_t phoff = ff_u32(d + (a64 ? 32 : 28)), phsize = a64 ? 56 : 32, count = ff_u16(d + (a64 ? 56 : 44));
+        uint64_t phoff = a64 ? ((uint64_t)ff_u32(d + 32) | ((uint64_t)ff_u32(d + 36) << 32)) : ff_u32(d + 28);
+        uint32_t phsize = a64 ? 56 : 32;
+        uint32_t count = ff_u16(d + (a64 ? 56 : 44));
+        if (phoff > sz || (uint64_t)count * phsize > sz - phoff) { free(d); return 1; }
         for (uint32_t i = 0; i < count && n < 8; i++) {
-            const unsigned char *p = d + phoff + i * phsize;
+            const unsigned char *p = d + phoff + (uint64_t)i * phsize;
             uint32_t flags = ff_u32(p + (a64 ? 4 : 24));
             if (ff_u32(p) != 1 || !(flags & 4) || (flags & 2)) continue;
-            segs[n].data = d + ff_u32(p + (a64 ? 8 : 4));
-            segs[n].vaddr = ff_u32(p + (a64 ? 16 : 8));
-            segs[n].size = ff_u32(p + (a64 ? 32 : 16));
+            uint64_t p_off = a64 ? ((uint64_t)ff_u32(p + 8) | ((uint64_t)ff_u32(p + 12) << 32)) : ff_u32(p + 4);
+            uint64_t p_vaddr = a64 ? ((uint64_t)ff_u32(p + 16) | ((uint64_t)ff_u32(p + 20) << 32)) : ff_u32(p + 8);
+            uint64_t p_filesz = a64 ? ((uint64_t)ff_u32(p + 32) | ((uint64_t)ff_u32(p + 36) << 32)) : ff_u32(p + 16);
+            if (p_off > sz || p_filesz > sz - p_off) { free(d); return 1; }
+            segs[n].data = d + p_off;
+            segs[n].vaddr = (uintptr_t)p_vaddr;
+            segs[n].size = (size_t)p_filesz;
             segs[n++].exec = (int)(flags & 1);
         }
         struct ff_patch patch;
