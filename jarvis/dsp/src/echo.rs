@@ -131,7 +131,7 @@ impl FirmwareEcho {
             return 0.0;
         }
         let mut sorted = [0.0f32; Self::KEEP];
-        for (dst, &src) in sorted[..n].iter_mut().zip(levels.iter()) {
+        for (dst, &src) in sorted[..n].iter_mut().zip(levels.iter().skip(levels.len() - n)) {
             *dst = src;
         }
         let at = (n * share / 100).min(n - 1);
@@ -828,5 +828,22 @@ mod tests {
             speech_out > noise_out * 3.0 && speech_out > 120.0,
             "quiet speech lost: speech_out={speech_out:.1}, noise_out={noise_out:.1}"
         );
+    }
+
+    #[test]
+    fn firmware_echo_percentile_uses_newest_tail_when_exceeding_keep() {
+        assert_eq!(FirmwareEcho::percentile(&VecDeque::new(), 50), 0.0);
+        let small: VecDeque<f32> = [30.0, 10.0, 20.0, 40.0].into_iter().collect();
+        assert_eq!(FirmwareEcho::percentile(&small, 50), 30.0);
+
+        let mut many = VecDeque::new();
+        for _ in 0..25 {
+            many.push_back(1.0);
+        }
+        for i in 0..FirmwareEcho::KEEP {
+            many.push_back(100.0 + i as f32);
+        }
+        assert_eq!(FirmwareEcho::percentile(&many, 0), 100.0);
+        assert_eq!(FirmwareEcho::percentile(&many, 50), 200.0);
     }
 }
