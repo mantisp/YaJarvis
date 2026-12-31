@@ -68,7 +68,7 @@ static enum ff_result tt_find(const struct ff_seg *segs, int count, int a64, str
             if (p) skip_str = segs[i].vaddr + (uintptr_t)(p - segs[i].data) + 1;
         }
         if (!has_str) {
-            const unsigned char *p = ff_mem(segs[i].data, segs[i].size, has_value, sizeof has_value - 1);
+            const unsigned char *p = ff_mem(segs[i].data, segs[i].size, has_value, sizeof has_value);
             if (p) has_str = segs[i].vaddr + (uintptr_t)(p - segs[i].data) + 1;
         }
     }
