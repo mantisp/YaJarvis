@@ -4,6 +4,7 @@
   import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, untrack } from "svelte";
   import { act, api, toast } from "#helpers/core.js";
+  import { mergeLoadedPhrases } from "#helpers/ha-phrases.js";
   import { trackDraft } from "#helpers/drafts.js";
 
   /** embedded — настройки внутри страницы «Умный дом»; иначе карточка в «Подключениях» ведёт на страницу. */
@@ -160,8 +161,8 @@
     }
   }
 
-  /** replaced — ID сохранённой или удалённой фразы: правки остальных при перечитывании не теряем. */
-  async function loadPhrases(replaced = "") {
+  /** replaced — ID сохранённой или удалённой фразы; sentJson — снимок отправленных полей для защиты правок во время запроса. */
+  async function loadPhrases(replaced = "", sentJson = null) {
     phrasesErr = "";
     try {
       const data = await api("GET", "/api/ha/phrases");
@@ -175,18 +176,16 @@
         chime: Boolean(p.chime),
         respect_night: p.respect_night !== false,
       }));
-      const idOf = (p) => p.id.trim().toLowerCase();
-      const kept = phrases.filter((p, i) => idOf(p) !== replaced && phraseEdited(p, i));
-      savedPhrases = fresh.map((phrase) => JSON.stringify(phraseValues(phrase)));
-      phrases = [
-        ...fresh.map((phrase) => {
-          const mine = kept.find((p) => !p.isNew && idOf(p) === idOf(phrase));
-          if (!mine) return phrase;
-          const { ready, duration_ms, profile_name } = phrase;
-          return Object.assign(mine, { ready, duration_ms, profile_name });
-        }),
-        ...kept.filter((p) => p.isNew),
-      ];
+      const merged = mergeLoadedPhrases({
+        fresh,
+        current: phrases,
+        savedJsonList: savedPhrases,
+        valueOf: phraseValues,
+        replacedId: replaced,
+        sentJson,
+      });
+      savedPhrases = merged.savedPhrases;
+      phrases = merged.phrases;
     } catch (e) {
       phrasesErr = e.message;
     }
@@ -241,18 +240,31 @@
     phraseBusy = { ...phraseBusy, [index]: generate ? "gen" : "save" };
     phrasesErr = "";
     try {
+      const sentJson = JSON.stringify(values);
       const res = await api("POST", "/api/ha/phrases", { ...values, generate, force, create_only: Boolean(ph.isNew) });
-      openPhrases.add(values.id);
-      savedPhrases[index] = JSON.stringify(values);
-      ph.isNew = false;
-      await loadPhrases(values.id);
-      toast(
-        generate
-          ? res.cached
-            ? "Фраза взята из кеша и сохранена"
-            : "Фраза сгенерирована и сохранена"
-          : "Фраза сохранена",
-      );
+      const savedId = String(res?.phrase?.id || values.id).trim().toLowerCase();
+      openPhrases.add(savedId);
+      const liveIdx = phrases.indexOf(ph);
+      if (liveIdx !== -1) {
+        savedPhrases[liveIdx] = sentJson;
+        if ((ph.id || "").trim().toLowerCase() === values.id) {
+          ph.isNew = false;
+        }
+      }
+      await loadPhrases(savedId, sentJson);
+      if (res.tts_error) {
+        const msg = `Фраза сохранена, но создать озвучку не удалось: ${res.tts_error}`;
+        phrasesErr = msg;
+        toast(msg, true);
+      } else {
+        toast(
+          generate
+            ? res.cached
+              ? "Фраза взята из кеша и сохранена"
+              : "Фраза сгенерирована и сохранена"
+            : "Фраза сохранена",
+        );
+      }
     } catch (e) {
       phrasesErr = e.message;
       toast(e.message, true);
