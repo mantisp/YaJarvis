@@ -50,9 +50,10 @@ static int tt_is_nullable_float_getvalue(const struct ff_seg *segs, int count, u
         size_t voff = (size_t)(verify - vs->vaddr);
         size_t vlim = vs->size - voff < 0x100 ? vs->size - voff : 0x100;
         int has_ldrb = 0, has_ref = 0;
+        /* В verify() на ARM64 часто стоит early RET на быстром пути до холодной ветки с "hasValue()",
+         * поэтому здесь на 0xd65f03c0 не прерываем сканирование. */
         for (size_t j = 0; j + 4 <= vlim; j += 4) {
             uint32_t vo = ff_u32(vs->data + voff + j);
-            if (vo == 0xd65f03c0u) break;
             if ((vo & 0xffffffe0u) == 0x39401000u) has_ldrb = 1; /* ldrb wN, [x0, #4] */
             if (ff_a64_ref(vs->data, vs->vaddr, voff + j, has_str)) has_ref = 1;
         }
