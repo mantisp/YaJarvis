@@ -69,6 +69,7 @@ static int sock = -1;
 static int raw_sock = -1;
 static int multi_sock = -1;
 static volatile int setup_state; /* 0 = не инициализировано, 1 = идёт setup, 2 = готово */
+static volatile int alsa_syms_state; /* 0 = не инициализировано, 1 = идёт, 2 = готово */
 static volatile int vqe_seen;
 static int active_proc;
 static int has_vqe_symbol;
@@ -169,16 +170,25 @@ static void *alsa_sym(const char *name, const char *ver) {
 }
 
 static void resolve_alsa_syms(void) {
-    if (!real_pcm_open) real_pcm_open = (alsa_open_fn)alsa_sym("snd_pcm_open", "ALSA_0.9");
-    if (!real_hw_params) real_hw_params = (alsa_hw_params_fn)alsa_sym("snd_pcm_hw_params", "ALSA_0.9");
-    if (!real_readi) real_readi = (alsa_readi_fn)alsa_sym("snd_pcm_readi", "ALSA_0.9");
-    if (!real_readn) real_readn = (alsa_readn_fn)alsa_sym("snd_pcm_readn", "ALSA_0.9");
-    if (!real_pcm_close) real_pcm_close = (alsa_close_fn)alsa_sym("snd_pcm_close", "ALSA_0.9");
-    if (!real_pcm_stream) real_pcm_stream = (alsa_stream_fn)alsa_sym("snd_pcm_stream", "ALSA_0.9");
-    if (!real_get_channels) real_get_channels = (alsa_get_uint_fn)alsa_sym("snd_pcm_hw_params_get_channels", "ALSA_0.9.0rc4");
-    if (!real_get_format) real_get_format = (alsa_get_int_fn)alsa_sym("snd_pcm_hw_params_get_format", "ALSA_0.9.0rc4");
-    if (!real_get_rate) real_get_rate = (alsa_get_rate_fn)alsa_sym("snd_pcm_hw_params_get_rate", "ALSA_0.9.0rc4");
-    if (!real_get_access) real_get_access = (alsa_get_int_fn)alsa_sym("snd_pcm_hw_params_get_access", "ALSA_0.9.0rc4");
+    if (__atomic_load_n(&alsa_syms_state, __ATOMIC_ACQUIRE) == 2) return;
+    for (;;) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&alsa_syms_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            real_pcm_open = (alsa_open_fn)alsa_sym("snd_pcm_open", "ALSA_0.9");
+            real_hw_params = (alsa_hw_params_fn)alsa_sym("snd_pcm_hw_params", "ALSA_0.9");
+            real_readi = (alsa_readi_fn)alsa_sym("snd_pcm_readi", "ALSA_0.9");
+            real_readn = (alsa_readn_fn)alsa_sym("snd_pcm_readn", "ALSA_0.9");
+            real_pcm_close = (alsa_close_fn)alsa_sym("snd_pcm_close", "ALSA_0.9");
+            real_pcm_stream = (alsa_stream_fn)alsa_sym("snd_pcm_stream", "ALSA_0.9");
+            real_get_channels = (alsa_get_uint_fn)alsa_sym("snd_pcm_hw_params_get_channels", "ALSA_0.9.0rc4");
+            real_get_format = (alsa_get_int_fn)alsa_sym("snd_pcm_hw_params_get_format", "ALSA_0.9.0rc4");
+            real_get_rate = (alsa_get_rate_fn)alsa_sym("snd_pcm_hw_params_get_rate", "ALSA_0.9.0rc4");
+            real_get_access = (alsa_get_int_fn)alsa_sym("snd_pcm_hw_params_get_access", "ALSA_0.9.0rc4");
+            __atomic_store_n(&alsa_syms_state, 2, __ATOMIC_RELEASE);
+            return;
+        }
+        if (expected == 2) return;
+    }
 }
 
 static int is_voice_process(void) {
@@ -228,7 +238,9 @@ static void setup(void) {
             sock = open_dgram(path, &dest, &dest_len);
         }
     }
-    has_vqe_symbol = dlsym(RTLD_NEXT, "YandexVqeC_GetOutputChannelData") != NULL ? 1 : 0;
+    vqe_output_fn vqe_sym = (vqe_output_fn)dlsym(RTLD_NEXT, "YandexVqeC_GetOutputChannelData");
+    if (vqe_sym) __atomic_store_n(&real_output, vqe_sym, __ATOMIC_RELEASE);
+    has_vqe_symbol = vqe_sym != NULL ? 1 : 0;
     const char *ch = getenv("JARVIS_MIC_CHANNEL");
     if (ch && *ch) {
         unsigned int k, i;
@@ -302,12 +314,10 @@ static int write_code(unsigned char *at, const unsigned char *bytes, size_t len)
     memcpy(at, bytes, len);
     __builtin___clear_cache((char *)at, (char *)at + len);
     if (mprotect((void *)from, size, PROT_READ | PROT_EXEC) != 0) {
-        /* Откатываем патч и пытаемся снять PROT_WRITE, чтобы страница не осталась RWX. */
+        /* Откатываем патч и пробуем вернуть RX; снимать PROT_EXEC с живой .text-страницы нельзя. */
         memcpy(at, orig, len);
         __builtin___clear_cache((char *)at, (char *)at + len);
-        if (mprotect((void *)from, size, PROT_READ | PROT_EXEC) != 0) {
-            (void)mprotect((void *)from, size, PROT_READ);
-        }
+        (void)mprotect((void *)from, size, PROT_READ | PROT_EXEC);
         return -1;
     }
     return 0;
@@ -341,13 +351,14 @@ static void fix_flac_format(void) {
 }
 
 __attribute__((constructor)) static void vqe_tap_ctor(void) {
+    /* Резолвим ALSA-символы однопоточно в конструкторе даже для дочерних процессов (без гонок и _dl_load_lock). */
+    resolve_alsa_syms();
     const char *path = getenv("JARVIS_MIC_SOCKET");
     if (!path || !*path) path = getenv("ALICE_CAPTURE_SOCKET");
     if (!path || !*path) return;
     ensure_setup();
     if (!active_proc) return;
     fix_flac_format();
-    resolve_alsa_syms();
     char line[96];
     int n = snprintf(line, sizeof line, "init vqe_sym=%d force_alsa=%d alsa=%d%d%d\n",
                      has_vqe_symbol, force_alsa,
@@ -418,15 +429,24 @@ static const float *extra_channel(void *engine, unsigned int kind, size_t n, int
     if (__atomic_load_n(refused, __ATOMIC_RELAXED) >= GIVE_UP) return NULL;
     const float *data = NULL;
     size_t frames = 0;
-    void *err = real_output(engine, kind, 0, &data, &frames);
+    vqe_output_fn out_fn = __atomic_load_n(&real_output, __ATOMIC_ACQUIRE);
+    if (!out_fn) return NULL;
+    void *err = out_fn(engine, kind, 0, &data, &frames);
     if (!err && data && frames == n) {
         __atomic_store_n(refused, 0, __ATOMIC_RELAXED);
         return data;
     }
     if (err) {
-        static void (*free_error)(void *);
-        if (!free_error) *(void **)&free_error = dlsym(RTLD_NEXT, "YandexVqeC_Error_Free");
-        if (free_error) free_error(err);
+        typedef void (*free_err_fn)(void *);
+        static free_err_fn free_error_sym;
+        static int free_error_resolved;
+        free_err_fn fn = __atomic_load_n(&free_error_sym, __ATOMIC_ACQUIRE);
+        if (!fn && !__atomic_load_n(&free_error_resolved, __ATOMIC_ACQUIRE)) {
+            fn = (free_err_fn)dlsym(RTLD_NEXT, "YandexVqeC_Error_Free");
+            __atomic_store_n(&free_error_sym, fn, __ATOMIC_RELEASE);
+            __atomic_store_n(&free_error_resolved, 1, __ATOMIC_RELEASE);
+        }
+        if (fn) fn(err);
     }
     if (__atomic_add_fetch(refused, 1, __ATOMIC_RELAXED) == GIVE_UP) {
         char line[64];
@@ -537,7 +557,9 @@ static unsigned int pick_active_channel(const uint32_t *peaks, unsigned int chan
 }
 
 static void capture_alsa(void *pcm, const void *interleaved, const void **noninterleaved, long got_frames) {
-    if (got_frames <= 0 || !pcm || !active_proc) return;
+    if (got_frames <= 0 || !pcm) return;
+    ensure_setup();
+    if (!active_proc) return;
     if (__atomic_load_n(&vqe_seen, __ATOMIC_RELAXED)) return;
     if (!interleaved && !noninterleaved) return;
 
@@ -671,12 +693,14 @@ static void capture_alsa(void *pcm, const void *interleaved, const void **nonint
 void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind, unsigned int index,
                                       const float **data, size_t *frames) {
     int saved = errno;
-    if (!real_output) {
-        real_output = (vqe_output_fn)dlsym(RTLD_NEXT, "YandexVqeC_GetOutputChannelData");
-        if (!real_output) _exit(2); /* без оригинала maind работать не может */
+    vqe_output_fn out_fn = __atomic_load_n(&real_output, __ATOMIC_ACQUIRE);
+    if (!out_fn) {
+        out_fn = (vqe_output_fn)dlsym(RTLD_NEXT, "YandexVqeC_GetOutputChannelData");
+        if (!out_fn) _exit(2); /* без оригинала maind работать не может */
+        __atomic_store_n(&real_output, out_fn, __ATOMIC_RELEASE);
     }
     errno = saved;
-    void *err = real_output(engine, kind, index, data, frames);
+    void *err = out_fn(engine, kind, index, data, frames);
     saved = errno;
 
     if (!err && data && *data && frames && *frames > 0 && *frames <= 4096) {
