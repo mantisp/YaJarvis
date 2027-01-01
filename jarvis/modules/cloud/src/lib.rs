@@ -240,9 +240,10 @@ impl Provider {
                 if !segment(model) {
                     return Err("Неверная модель Gemini".into());
                 }
-                client
+                let req = client
                     .post(self.base.join(&format!("v1beta/models/{model}:generateContent")).unwrap())
-                    .json(&params["body"])
+                    .json(&params["body"]);
+                if op == "text" { req.timeout(text_timeout(params)) } else { req }
             }
             #[cfg(feature = "gemini")]
             ("gemini", "interactions.create") => client
@@ -939,7 +940,11 @@ impl Events {
                     ready.push(std::mem::take(&mut self.data));
                 }
             } else if let Some(data) = line.strip_prefix("data:") {
-                self.data.push_str(data.trim_start());
+                let piece = data.trim_start();
+                if self.data.len() + piece.len() > 8 * 1024 * 1024 {
+                    return Err("Слишком большой ответ провайдера".into());
+                }
+                self.data.push_str(piece);
             }
         }
         Ok(ready)
@@ -1205,7 +1210,7 @@ fn pick_gemini_probe_model(models_response: &Value) -> String {
         }
         candidates.push(name);
     }
-    for preferred in ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"] {
+    for preferred in ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash-lite"] {
         if candidates.contains(&preferred) {
             return preferred.to_string();
         }
@@ -1220,7 +1225,7 @@ fn pick_gemini_probe_model(models_response: &Value) -> String {
             return name.to_string();
         }
     }
-    "gemini-2.5-flash".to_string()
+    "gemini-3.5-flash-lite".to_string()
 }
 
 #[cfg(feature = "gemini")]

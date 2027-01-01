@@ -1395,10 +1395,15 @@ impl Tools {
                 p.id.clear();
                 p.prompt.clear();
             }
-            let instr = if p.prompt.trim().is_empty() {
+            let prompt_text = if p.prompt.trim().is_empty() {
+                String::new()
+            } else {
+                s.prompt_text(p.prompt.trim())
+            };
+            let instr = if prompt_text.trim().is_empty() {
                 "Отвечай кратко и по-русски."
             } else {
-                p.prompt.trim()
+                prompt_text.trim()
             };
             let pool = self.gemini_pool.get().cloned();
             return match tokio::time::timeout(
@@ -1870,9 +1875,15 @@ impl Tools {
                             Ok(())
                         });
                     }
-                    crate::bluetooth::enable_pairing(name.as_deref()).unwrap_or_else(|e| format!("Bluetooth: {e}"))
+                    tokio::task::spawn_blocking(move || crate::bluetooth::enable_pairing(name.as_deref()))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                        .unwrap_or_else(|e| format!("Bluetooth: {e}"))
                 }
-                "off" => crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}")),
+                "off" => tokio::task::spawn_blocking(crate::bluetooth::disable)
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                    .unwrap_or_else(|e| format!("Bluetooth: {e}")),
                 "status" => crate::bluetooth::status_reply().await,
                 _ => "Неизвестное действие bluetooth.".into(),
             };

@@ -605,7 +605,7 @@ impl Voice {
                             model,
                             None,
                             tools,
-                            defs,
+                            defs.clone(),
                             ready,
                             commands,
                             None,
@@ -663,10 +663,6 @@ impl Voice {
             return Err(failure.detail);
         }
         let models = selected_live_models(&p);
-        let (context, defs) = match &tools {
-            Some(tools) => tools.prepare().await,
-            None => (String::new(), vec![]),
-        };
         let voice = if p.voice.is_empty() { "Kore" } else { &p.voice };
 
         let candidates = gemini_candidates(
@@ -689,6 +685,8 @@ impl Voice {
             return Err(failure.detail);
         }
 
+        let mut prepared: Option<(String, Vec<Value>)> = None;
+
         'cand: for (attempt_idx, cand) in candidates.iter().enumerate() {
             if self.cancelled.load(Ordering::SeqCst) {
                 return Ok(());
@@ -701,7 +699,20 @@ impl Voice {
             let mut search = tools.is_some() && p.web_search && !crate::gemini::search_blocked(&cand.model);
             loop {
             self.check_prompt_access()?;
-            let socket = match Link::open(provider.clone(), &cand.key, Value::Null).await {
+            let open_res = if prepared.is_none() {
+                let prep_fut = async {
+                    match &tools {
+                        Some(tools) => tools.prepare().await,
+                        None => (String::new(), vec![]),
+                    }
+                };
+                let (prep, sock) = tokio::join!(prep_fut, Link::open(provider.clone(), &cand.key, Value::Null));
+                prepared = Some(prep);
+                sock
+            } else {
+                Link::open(provider.clone(), &cand.key, Value::Null).await
+            };
+            let socket = match open_res {
                 Ok(s) => s,
                 Err(err) => {
                     let failure = classify("gemini", Stage::Connect, &err, None, vpn_blocked());
@@ -735,13 +746,14 @@ impl Voice {
                 }
             };
 
+            let (context, defs) = prepared.as_ref().expect("tools prepared");
             let start = crate::gemini::live_setup(
                 &cand.model,
                 voice,
                 if isolated { "" } else { &p.voice_fallback },
                 &format!("{instructions}\n{context}{}", crate::rules::model_note(&cand.model)),
                 &settings.language,
-                &defs,
+                defs,
                 search,
             );
             let mut socket = socket;
@@ -786,7 +798,7 @@ impl Voice {
                             &cand.model,
                             None,
                             tools,
-                            defs,
+                            defs.clone(),
                             ready,
                             commands,
                             if isolated { None } else { opts.gemini_pool.as_ref().map(|p| (p.clone(), cand.key_index)) },
@@ -916,7 +928,6 @@ impl Voice {
         );
         loop {
             tokio::select! {
-                biased;
                 result = tasks.join_next(), if !tasks.is_empty() => {
                     self.dialog.working(-1);
                     let (name, args, outcome, value) = match result.ok_or("Вызов инструмента завершился")? {
@@ -1331,10 +1342,35 @@ impl Voice {
                                 log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
                             }
                             let limit = match name.as_str() { "play_music" => 35, "ask_gemini_agent" => 100, _ => 15 };
-                            let music = declared && name == "play_music";
-                            if music {
-                                music_loading.fetch_add(1, Ordering::SeqCst);
+                            struct PlayMusicCancelGuard {
+                                counter: Arc<AtomicUsize>,
+                                tools: Arc<Tools>,
+                                rt: tokio::runtime::Handle,
+                                armed: bool,
                             }
+                            impl Drop for PlayMusicCancelGuard {
+                                fn drop(&mut self) {
+                                    if self.armed {
+                                        self.counter.fetch_sub(1, Ordering::SeqCst);
+                                        let tools = self.tools.clone();
+                                        self.rt.spawn(async move {
+                                            tools.cancel_loading_music().await;
+                                        });
+                                    }
+                                }
+                            }
+                            let music = declared && name == "play_music";
+                            let mut music_guard = if music {
+                                music_loading.fetch_add(1, Ordering::SeqCst);
+                                Some(PlayMusicCancelGuard {
+                                    counter: music_loading.clone(),
+                                    tools: tools.clone(),
+                                    rt: tokio::runtime::Handle::current(),
+                                    armed: true,
+                                })
+                            } else {
+                                None
+                            };
                             // Keep reading the websocket while waiting for the end of the phrase.
                             // Taking the cloud claim before this point could create a second timer
                             // here while the full request is being delivered to the named speaker.
@@ -1381,7 +1417,8 @@ impl Voice {
                             } else {
                                 missing.unwrap_or_default()
                             };
-                            if music {
+                            if let Some(mut g) = music_guard.take() {
+                                g.armed = false;
                                 music_loading.fetch_sub(1, Ordering::SeqCst);
                             }
                             if tools.prompt_access().is_none() {

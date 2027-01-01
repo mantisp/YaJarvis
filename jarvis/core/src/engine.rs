@@ -419,6 +419,39 @@ fn session_stuck_silent(
     since_last_voice.unwrap_or(since_ready) >= MAX_SILENT_SESSION
 }
 
+/// Сессия завершилась по обычному таймауту тишины (после REPLY_WAIT_S), но провайдер
+/// принял обращённый к ассистенту вопрос пользователя (`user_turns > 0`, не `Said::About`)
+/// и не дал ни ответа, ни вызова инструмента.
+fn idle_without_provider_reply(
+    single_reply_finished: bool,
+    answered: bool,
+    waiting_for_reply: bool,
+    user_turns: usize,
+    delegations: i32,
+    awaiting_tool_reply: bool,
+    is_about_mention: bool,
+) -> bool {
+    !single_reply_finished
+        && !answered
+        && !waiting_for_reply
+        && user_turns > 0
+        && !is_about_mention
+        && delegations == 0
+        && !awaiting_tool_reply
+}
+
+#[test]
+fn idle_without_provider_reply_triggers_fallback_only_for_unanswered_user_turn() {
+    assert!(idle_without_provider_reply(false, false, false, 1, 0, false, false));
+    assert!(!idle_without_provider_reply(false, true, false, 1, 0, false, false));
+    assert!(!idle_without_provider_reply(false, false, false, 0, 0, false, false));
+    assert!(!idle_without_provider_reply(false, false, true, 1, 0, false, false));
+    assert!(!idle_without_provider_reply(false, false, false, 1, 1, false, false));
+    assert!(!idle_without_provider_reply(false, false, false, 1, 0, true, false));
+    assert!(!idle_without_provider_reply(true, false, false, 1, 0, false, false));
+    assert!(!idle_without_provider_reply(false, false, false, 1, 0, false, true));
+}
+
 /// Перебивать ответ словом активации только когда колонка реально говорит, после окна сходимости VQE AEC
 /// на начале фразы и с повышенным порогом уверенности (чтобы остаточное эхо первого слова не обрывало ответ).
 fn should_wake_interrupt(
@@ -5925,6 +5958,7 @@ impl Engine {
         let mut speaking = false;
         let mut was_working = false;
         let mut plugin_finished = None;
+        let mut tool_finished: Option<Instant> = None;
         let mut answered = false;
         let mut user_spoke = !by_word && opening.is_none() && !continued;
         let mut name = NameCheck { called: (!sure).then(Arc::default), ..NameCheck::default() };
@@ -6623,8 +6657,12 @@ impl Engine {
             let active_tasks = x.dialog().delegations();
             let working = !waiting_for_reply && active_tasks > 0;
             let live_plugin = p.live_delegate().is_some();
-            if was_working && active_tasks == 0 && live_plugin {
-                plugin_finished = Some(Instant::now());
+            if was_working && active_tasks == 0 {
+                let now = Instant::now();
+                tool_finished = Some(now);
+                if live_plugin {
+                    plugin_finished = Some(now);
+                }
             }
             let plugin_busy = live_plugin && (working || plugin_audio_pending(plugin_finished, last_voice, Instant::now()));
             if working && !was_working && !speaking {
@@ -6691,20 +6729,37 @@ impl Engine {
                 }
             }
             let deferred = &x.dialog().deferred;
-            if !chat && !plugin_busy && !waiting_for_reply && !deferred.rendering()
-                && !deferred.delivery_grace() && session_stuck_silent(
+            if !chat && !plugin_busy && !waiting_for_reply && !x.dialog().awaiting_tool_reply()
+                && !deferred.rendering() && !deferred.delivery_grace() && session_stuck_silent(
                 by_word,
                 answered,
                 speaking || whispering,
                 active_tasks,
                 x.dialog().user_turns(),
                 ready_at.elapsed(),
-                last_voice.map(|t| t.elapsed()),
+                last_voice.max(tool_finished).map(|t| t.elapsed()),
             ) {
                 log::info!("разговор: нет ответа модели — закрываю сессию");
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));
-                events.ended("error");
+                // Только подтверждённый расшифрованный запрос пользователя (`user_turns > 0`, не упоминание
+                // о боте) считается сбоем провайдера; сырой фоновый шум (`heard_input_since` при `user_turns == 0`)
+                // закрываем молча без fallback и без ночного сигнала ошибки.
+                let is_about = by_word && s.ignore_mentions && matches!(first_said, crate::addressed::Said::About);
+                if !answered && x.dialog().user_turns() > 0 && !is_about {
+                    events.ended("error");
+                    let failure = crate::voice_error::classify(
+                        provider_id,
+                        crate::voice_error::Stage::Stream,
+                        "Модель не ответила на запрос",
+                        None,
+                        false,
+                    );
+                    x.dialog().finish_turn(&failure.detail);
+                    close(&sess);
+                    return Some(failure);
+                }
+                events.ended(if by_word && x.dialog().user_turns() == 0 { "false_wake" } else { "idle" });
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -7073,6 +7128,29 @@ impl Engine {
                     log::info!("разговор: один ответ — снова жду слово активации");
                 } else {
                     log::info!("разговор: тишина {idle:.0} с — окончен");
+                }
+                let is_about = by_word && s.ignore_mentions && matches!(first_said, crate::addressed::Said::About);
+                if idle_without_provider_reply(
+                    single_reply_finished,
+                    answered,
+                    waiting_for_reply,
+                    x.dialog().user_turns(),
+                    x.dialog().delegations(),
+                    x.dialog().awaiting_tool_reply(),
+                    is_about,
+                ) {
+                    log::info!("разговор: провайдер не ответил на запрос — передаю на резерв");
+                    let failure = crate::voice_error::classify(
+                        provider_id,
+                        crate::voice_error::Stage::Stream,
+                        "Модель не ответила на запрос",
+                        None,
+                        false,
+                    );
+                    events.ended("error");
+                    x.dialog().finish_turn(&failure.detail);
+                    close(&sess);
+                    return Some(failure);
                 }
                 if !single_reply_finished && !answered && (!user_spoke || waiting_for_reply) {
                     // На вопрос плагина никто не ответил — вернуться в ожидание без сигнала.
@@ -8886,7 +8964,10 @@ impl Engine {
                     } else if crate::multiroom::follower_active() {
                         e.music.suppress_alice_button();
                     } else {
-                        e.rt.block_on(e.music.pause_button(&e.host));
+                        let e_cmd = e.clone();
+                        e.rt.clone().spawn(async move {
+                            e_cmd.music.pause_button(&e_cmd.host).await;
+                        });
                     }
                 }
                 if let Some(op) = parse_alice_player_frame(line) {
@@ -8930,7 +9011,12 @@ impl Engine {
             ("/data/quasar/daemons_logs/mediad.log", Box::new(move |line| {
                 let Some(e) = w2.upgrade() else { return };
                 let started = e.music.alice.lock().unwrap().media_log(line);
-                if started { e.rt.block_on(e.music.alice_started(&e.host)); }
+                if started {
+                    let e_cmd = e.clone();
+                    e.rt.clone().spawn(async move {
+                        e_cmd.music.alice_started(&e_cmd.host).await;
+                    });
+                }
             })),
         ]);
     }
