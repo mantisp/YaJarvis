@@ -269,6 +269,9 @@ pub struct LedSettings {
     /// Яркость часов и кольца по освещённости комнаты (датчик света Миди).
     #[serde(default = "default_true")]
     pub auto_brightness: bool,
+    /// Нижний порог автояркости в процентах (0 — порог по умолчанию для модели, иначе 5..=100).
+    #[serde(default)]
+    pub auto_brightness_min: i64,
     /// Пока работает Алиса, кольцо под её музыку, громкость и смену трека рисует она сама,
     /// а Джарвис показывает свой разговор и сигналы, на Миди ещё часы и эквалайзер. Иначе оба рисуют поверх друг друга.
     #[serde(default = "default_true")]
@@ -281,6 +284,14 @@ impl LedSettings {
             &self.style
         } else {
             "builtin"
+        }
+    }
+
+    pub fn auto_brightness_min_factor(&self) -> f64 {
+        if self.auto_brightness_min <= 0 {
+            0.0
+        } else {
+            self.auto_brightness_min.clamp(5, 100) as f64 / 100.0
         }
     }
 }
@@ -305,6 +316,7 @@ pub fn default_led() -> LedSettings {
         eye_style: default_eye_style(),
         moods: true,
         auto_brightness: true,
+        auto_brightness_min: 0,
         alice_animations: true,
     }
 }

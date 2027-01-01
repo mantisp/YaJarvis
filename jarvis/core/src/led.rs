@@ -228,6 +228,7 @@ struct St {
     /// Яркость часов и кольца по освещённости комнаты.
     ambient: crate::led_scene::Ambient,
     auto_dim: bool,
+    auto_min: f64,
     /// Ночник, лава-лампа или свеча: кольцо и кнопка, пока не выключат.
     lamp: Option<crate::led_scene::LampShow>,
     /// Кнопка «подсветка» Orion: тёплое свечение задних зон, пока станция молчит.
@@ -2552,7 +2553,8 @@ impl St {
     /// Здесь яркость умножается после гаммы, поэтому нижняя граница своя.
     fn active_clock_dim(&mut self) -> f64 {
         if self.auto_dim && self.midi.ring.is_none() && self.midi.display.is_none() {
-            active_dim(self.ambient.factor(Instant::now()), ACTIVE_CLOCK_DIM, true)
+            let base = active_dim(self.ambient.factor(Instant::now()), ACTIVE_CLOCK_DIM, true);
+            if self.ambient.has_sample() { base.max(self.auto_min) } else { base }
         } else {
             self.dim
         }
@@ -2677,14 +2679,16 @@ impl St {
             // и сохраняем коэффициент до конца диалога. Яркость профиля
             // и ночной предел уже учтены в палитре до гамма-коррекции.
             if panel.active() { return self.dim; }
-            return self.ambient.factor(now).max(0.70);
+            let k = self.ambient.factor(now).max(0.70);
+            return if self.ambient.has_sample() { k.max(self.auto_min) } else { k };
         }
         let k = self.ambient.factor(now);
-        if self.midi.display.is_some() || self.midi.ring.is_some() {
+        let base = if self.midi.display.is_some() || self.midi.ring.is_some() {
             crate::led_scene::midi_dim(k, self.ambient.has_sample())
         } else {
             active_dim(k, ACTIVE_RING_DIM, self.active())
-        }
+        };
+        if self.ambient.has_sample() { base.max(self.auto_min) } else { base }
     }
 
     fn paint_stopwatch(&mut self, light: StopwatchLight, now: Instant) {
@@ -3126,6 +3130,7 @@ impl Leds {
                 mood: None,
                 ambient: crate::led_scene::Ambient::discover(),
                 auto_dim: initial.auto_brightness,
+                auto_min: initial.auto_brightness_min_factor(),
                 lamp: None,
                 backlight: false,
                 ring_clip: None,
@@ -3715,6 +3720,7 @@ impl Leds {
             st.wave = s.eye_style == "wave";
             st.midi.face.small = s.eye_style != "big";
             st.auto_dim = s.auto_brightness;
+            st.auto_min = s.auto_brightness_min_factor();
             let global_display: crate::music::PluginDisplayMode = s.music_display.into();
             if st.midi.playback.style != global_display {
                 st.midi.playback.last_drawn = None;
@@ -4218,6 +4224,7 @@ impl Inner {
             st.wave = s.eye_style == "wave";
             st.midi.face.small = s.eye_style != "big";
             st.auto_dim = s.auto_brightness;
+            st.auto_min = s.auto_brightness_min_factor();
         }
         if force && mode == Mode::Off && st.mode == Mode::Off {
             if let Some(panel) = &mut st.station2 { panel.release(); }
@@ -4767,6 +4774,7 @@ mod tests {
                 mood: None,
                 ambient: crate::led_scene::Ambient::none(),
                 auto_dim: false,
+                auto_min: 0.0,
                 lamp: None,
                 backlight: false,
                 ring_clip: None,
@@ -4864,6 +4872,7 @@ mod tests {
                     mood: None,
                 ambient: crate::led_scene::Ambient::none(),
                 auto_dim: false,
+                auto_min: 0.0,
                 lamp: None,
                 backlight: false,
                 ring_clip: None,
@@ -4980,6 +4989,7 @@ mod tests {
             mood: None,
                 ambient: crate::led_scene::Ambient::none(),
                 auto_dim: false,
+                auto_min: 0.0,
                 lamp: None,
                 backlight: false,
                 ring_clip: None,
@@ -5087,6 +5097,7 @@ mod tests {
                     mood: None,
                     ambient: crate::led_scene::Ambient::none(),
                     auto_dim: false,
+                    auto_min: 0.0,
                     lamp: None,
                     backlight: false,
                     ring_clip: None,
@@ -5189,6 +5200,7 @@ mod tests {
                     mood: None,
                     ambient: crate::led_scene::Ambient::none(),
                     auto_dim: false,
+                    auto_min: 0.0,
                     lamp: None,
                     backlight: false,
                     ring_clip: None,
@@ -5512,6 +5524,7 @@ mod tests {
             mood: None,
             ambient: crate::led_scene::Ambient::none(),
             auto_dim: false,
+            auto_min: 0.0,
             lamp: None,
             backlight: false,
             ring_clip: None,
@@ -6616,5 +6629,56 @@ mod tests {
         st.draw_clock_time();
         assert_ne!(shown(&st), theirs, "включённые часы снова видны");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn auto_brightness_min_raises_floor_only_after_first_sensor_sample() {
+        let dir = std::env::temp_dir().join(format!("jarvis-auto-min-{}", crate::settings::rand_hex(6)));
+        let dev = dir.join("device1");
+        std::fs::create_dir_all(&dev).unwrap();
+        let sensor_file = dev.join("in_intensity_input");
+        // До первого валидного замера действует защита от яркой вспышки при старте.
+        std::fs::write(&sensor_file, "bad\n").unwrap();
+        let mut st = state_with_clock(vec![]);
+        st.ambient = crate::led_scene::Ambient::discover_in(&dir);
+        st.auto_dim = true;
+        st.auto_min = 0.35;
+        let t0 = Instant::now();
+        assert_eq!(st.ambient_dim(t0), crate::led_scene::DARK_FACTOR);
+
+        // После замера в темноте яркость не опускается ниже заданного минимума.
+        std::fs::write(&sensor_file, "0.0\n").unwrap();
+        let t1 = t0 + crate::led_scene::Ambient::PERIOD + Duration::from_millis(10);
+        assert_eq!(st.ambient_dim(t1), 0.35);
+
+        // На ярком свету минимум не ограничивает верхнюю границу.
+        std::fs::write(&sensor_file, "200.0\n").unwrap();
+        let t2 = t1 + crate::led_scene::Ambient::PERIOD + Duration::from_millis(10);
+        let _ = st.ambient_dim(t2);
+        let t3 = t2 + Duration::from_secs(4);
+        assert_eq!(st.ambient_dim(t3), 1.0);
+
+        // При 0 (по умолчанию) остаётся прежний порог без подъёма.
+        st.auto_min = 0.0;
+        std::fs::write(&sensor_file, "0.0\n").unwrap();
+        let t4 = t3 + crate::led_scene::Ambient::PERIOD + Duration::from_millis(10);
+        let _ = st.ambient_dim(t4);
+        let t5 = t4 + Duration::from_secs(3);
+        assert_eq!(st.ambient_dim(t5), crate::led_scene::DARK_FACTOR);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configure_updates_auto_brightness_min_floor() {
+        let dir = std::env::temp_dir().join(format!("jarvis-cfg-min-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let leds = Leds::new_at(Box::new(crate::settings::default_led), &dir);
+        assert_eq!(leds.inner.st.lock().unwrap().auto_min, 0.0);
+        leds.configure(&LedSettings { auto_brightness_min: 30, ..crate::settings::default_led() });
+        assert_eq!(leds.inner.st.lock().unwrap().auto_min, 0.30);
+        leds.configure(&LedSettings { auto_brightness_min: 0, ..crate::settings::default_led() });
+        assert_eq!(leds.inner.st.lock().unwrap().auto_min, 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
