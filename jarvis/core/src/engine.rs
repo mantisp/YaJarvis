@@ -5958,6 +5958,7 @@ impl Engine {
         let mut speaking = false;
         let mut was_working = false;
         let mut plugin_finished = None;
+        let mut tool_finished: Option<Instant> = None;
         let mut answered = false;
         let mut user_spoke = !by_word && opening.is_none() && !continued;
         let mut name = NameCheck { called: (!sure).then(Arc::default), ..NameCheck::default() };
@@ -6656,8 +6657,12 @@ impl Engine {
             let active_tasks = x.dialog().delegations();
             let working = !waiting_for_reply && active_tasks > 0;
             let live_plugin = p.live_delegate().is_some();
-            if was_working && active_tasks == 0 && live_plugin {
-                plugin_finished = Some(Instant::now());
+            if was_working && active_tasks == 0 {
+                let now = Instant::now();
+                tool_finished = Some(now);
+                if live_plugin {
+                    plugin_finished = Some(now);
+                }
             }
             let plugin_busy = live_plugin && (working || plugin_audio_pending(plugin_finished, last_voice, Instant::now()));
             if working && !was_working && !speaking {
@@ -6724,15 +6729,15 @@ impl Engine {
                 }
             }
             let deferred = &x.dialog().deferred;
-            if !chat && !plugin_busy && !waiting_for_reply && !deferred.rendering()
-                && !deferred.delivery_grace() && session_stuck_silent(
+            if !chat && !plugin_busy && !waiting_for_reply && !x.dialog().awaiting_tool_reply()
+                && !deferred.rendering() && !deferred.delivery_grace() && session_stuck_silent(
                 by_word,
                 answered,
                 speaking || whispering,
                 active_tasks,
                 x.dialog().user_turns(),
                 ready_at.elapsed(),
-                last_voice.map(|t| t.elapsed()),
+                last_voice.max(tool_finished).map(|t| t.elapsed()),
             ) {
                 log::info!("разговор: нет ответа модели — закрываю сессию");
                 self.player.stop(true);
@@ -8959,7 +8964,10 @@ impl Engine {
                     } else if crate::multiroom::follower_active() {
                         e.music.suppress_alice_button();
                     } else {
-                        e.rt.block_on(e.music.pause_button(&e.host));
+                        let e_cmd = e.clone();
+                        e.rt.clone().spawn(async move {
+                            e_cmd.music.pause_button(&e_cmd.host).await;
+                        });
                     }
                 }
                 if let Some(op) = parse_alice_player_frame(line) {
@@ -9003,7 +9011,12 @@ impl Engine {
             ("/data/quasar/daemons_logs/mediad.log", Box::new(move |line| {
                 let Some(e) = w2.upgrade() else { return };
                 let started = e.music.alice.lock().unwrap().media_log(line);
-                if started { e.rt.block_on(e.music.alice_started(&e.host)); }
+                if started {
+                    let e_cmd = e.clone();
+                    e.rt.clone().spawn(async move {
+                        e_cmd.music.alice_started(&e_cmd.host).await;
+                    });
+                }
             })),
         ]);
     }

@@ -240,9 +240,10 @@ impl Provider {
                 if !segment(model) {
                     return Err("Неверная модель Gemini".into());
                 }
-                client
+                let req = client
                     .post(self.base.join(&format!("v1beta/models/{model}:generateContent")).unwrap())
-                    .json(&params["body"])
+                    .json(&params["body"]);
+                if op == "text" { req.timeout(text_timeout(params)) } else { req }
             }
             #[cfg(feature = "gemini")]
             ("gemini", "interactions.create") => client
@@ -939,7 +940,11 @@ impl Events {
                     ready.push(std::mem::take(&mut self.data));
                 }
             } else if let Some(data) = line.strip_prefix("data:") {
-                self.data.push_str(data.trim_start());
+                let piece = data.trim_start();
+                if self.data.len() + piece.len() > 8 * 1024 * 1024 {
+                    return Err("Слишком большой ответ провайдера".into());
+                }
+                self.data.push_str(piece);
             }
         }
         Ok(ready)
