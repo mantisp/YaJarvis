@@ -490,7 +490,7 @@ static size_t read_bio_pcm(FILE *fp, int16_t **out_pcm) {
     if (nbytes >= 4) {
         uint32_t hdr = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
                        ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
-        if (hdr > 0 && nbytes == 4 + (size_t)hdr * 2) {
+        if (hdr > 0 && (nbytes - 4) % 2 == 0 && (size_t)hdr == (nbytes - 4) / 2) {
             off = 4;
             samples = (size_t)hdr;
         }
@@ -517,7 +517,7 @@ static int read_ca_stdin(FILE *fp, int16_t **out_vqe, size_t *out_vn,
     }
     uint32_t hdr = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
                    ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
-    if (hdr == 0 || nbytes < 4 + (size_t)hdr * 4) {
+    if (hdr == 0 || (size_t)hdr > (nbytes - 4) / 4) {
         free(raw);
         return -2;
     }
@@ -727,7 +727,11 @@ static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t 
     int nf = nf_v < nf_r ? nf_v : nf_r;
     if (nd == 3 && tf_t_dim(in0, 1) > 0 && tf_t_dim(in0, 1) != nf) {
         int32_t dims[3] = {1, nf, feat_dim};
-        if (tf_resize(ca.interp, 0, dims, 3) == 0) tf_alloc(ca.interp);
+        if (tf_resize(ca.interp, 0, dims, 3) != 0 || tf_alloc(ca.interp) != 0) {
+            free(fv); free(fr);
+            tf_bundle_free(&ca);
+            return -2;
+        }
     }
 
     TfTensor ci = tf_in_tensor(ca.interp, 0);
@@ -742,11 +746,11 @@ static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t 
     if (nd == 2 && tf_t_dim(in0, 0) == 1 && nf > 0) {
         /* Векторный вход [1, 74]: усредняем Fbank кадров по omni[0..23] и raw[23..46]. */
         for (int t = 0; t < nf; t++) {
-            for (int k = 0; k < 23 && k < feat_dim; k++) {
+            for (int k = 0; k < 23 && k < feat_dim && (size_t)k < cfloats; k++) {
                 buf[k] += fv[(size_t)t * 23 + (size_t)k];
             }
             if (feat_dim >= 46) {
-                for (int k = 0; k < 23; k++) {
+                for (int k = 0; k < 23 && (size_t)(23 + k) < cfloats; k++) {
                     buf[23 + k] += fr[(size_t)t * 23 + (size_t)k];
                 }
             }
