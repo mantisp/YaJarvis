@@ -943,7 +943,6 @@ impl Voice {
         );
         loop {
             tokio::select! {
-                biased;
                 result = tasks.join_next(), if !tasks.is_empty() => {
                     if let Some(t) = trace { t.mark("завершение инструмента"); }
                     self.dialog.working(-1);
@@ -1378,10 +1377,35 @@ impl Voice {
                                 log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
                             }
                             let limit = match name.as_str() { "play_music" => 35, "ask_gemini_agent" => 100, _ => 15 };
-                            let music = declared && name == "play_music";
-                            if music {
-                                music_loading.fetch_add(1, Ordering::SeqCst);
+                            struct PlayMusicCancelGuard {
+                                counter: Arc<AtomicUsize>,
+                                tools: Arc<Tools>,
+                                rt: tokio::runtime::Handle,
+                                armed: bool,
                             }
+                            impl Drop for PlayMusicCancelGuard {
+                                fn drop(&mut self) {
+                                    if self.armed {
+                                        self.counter.fetch_sub(1, Ordering::SeqCst);
+                                        let tools = self.tools.clone();
+                                        self.rt.spawn(async move {
+                                            tools.cancel_loading_music().await;
+                                        });
+                                    }
+                                }
+                            }
+                            let music = declared && name == "play_music";
+                            let mut music_guard = if music {
+                                music_loading.fetch_add(1, Ordering::SeqCst);
+                                Some(PlayMusicCancelGuard {
+                                    counter: music_loading.clone(),
+                                    tools: tools.clone(),
+                                    rt: tokio::runtime::Handle::current(),
+                                    armed: true,
+                                })
+                            } else {
+                                None
+                            };
                             // Keep reading the websocket while waiting for the end of the phrase.
                             // Taking the cloud claim before this point could create a second timer
                             // here while the full request is being delivered to the named speaker.
@@ -1428,7 +1452,8 @@ impl Voice {
                             } else {
                                 missing.unwrap_or_default()
                             };
-                            if music {
+                            if let Some(mut g) = music_guard.take() {
+                                g.armed = false;
                                 music_loading.fetch_sub(1, Ordering::SeqCst);
                             }
                             if tools.prompt_access().is_none() {
