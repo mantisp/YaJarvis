@@ -133,10 +133,12 @@ mod simd {
             return;
         }
         assert!(stride >= n);
-        assert!(w.len() >= (k - 1) * stride + n);
+        let need_w = (k - 1).checked_mul(stride).and_then(|v| v.checked_add(n)).expect("w index overflow");
+        assert!(w.len() >= need_w);
         let pd = dst.as_mut_ptr();
         let ps = src.as_ptr();
         let pw = w.as_ptr();
+        // SAFETY: `stride >= n` and `w.len() >= (k - 1) * stride + n` are checked without overflow above.
         unsafe {
             let mut c = 0usize;
             while c + 16 <= n {
@@ -206,9 +208,13 @@ mod simd {
             return;
         }
         assert!(dst_stride >= n && w_stride >= n);
-        assert!(dst.len() >= 3 * dst_stride + n);
-        assert!(src.len() >= 3 * src_stride + k);
-        assert!(w.len() >= (k - 1) * w_stride + n);
+        let need_dst = 3usize.checked_mul(dst_stride).and_then(|v| v.checked_add(n)).expect("dst index overflow");
+        let need_src = 3usize.checked_mul(src_stride).and_then(|v| v.checked_add(k)).expect("src index overflow");
+        let need_w = (k - 1).checked_mul(w_stride).and_then(|v| v.checked_add(n)).expect("w index overflow");
+        assert!(dst.len() >= need_dst);
+        assert!(src.len() >= need_src);
+        assert!(w.len() >= need_w);
+        // SAFETY: all 4 row strides and weight matrix bounds are verified without overflow above.
         unsafe {
             let pd0 = dst.as_mut_ptr();
             let pd1 = pd0.add(dst_stride);
@@ -374,9 +380,13 @@ mod simd {
             return;
         }
         assert!(dst_stride >= n && w_stride >= n);
-        assert!(dst.len() >= dst_stride + n);
-        assert!(src.len() >= src_stride + k);
-        assert!(w.len() >= (k - 1) * w_stride + n);
+        let need_dst = dst_stride.checked_add(n).expect("dst index overflow");
+        let need_src = src_stride.checked_add(k).expect("src index overflow");
+        let need_w = (k - 1).checked_mul(w_stride).and_then(|v| v.checked_add(n)).expect("w index overflow");
+        assert!(dst.len() >= need_dst);
+        assert!(src.len() >= need_src);
+        assert!(w.len() >= need_w);
+        // SAFETY: both row strides and weight matrix bounds are verified without overflow above.
         unsafe {
             let pd0 = dst.as_mut_ptr();
             let pd1 = pd0.add(dst_stride);
@@ -797,7 +807,7 @@ impl<'a> Bin<'a> {
         };
         if self.err || self.b.len() < bytes {
             self.err = true;
-            return vec![0.0; n];
+            return Vec::new();
         }
         let v = self.b[..bytes].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         self.b = &self.b[bytes..];

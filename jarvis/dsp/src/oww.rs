@@ -210,7 +210,7 @@ impl OwwHead {
         let w2 = if head_compact { hr.i16s_scaled(h, h) } else { hr.f32s(h * h) };
         let b2 = hr.f32s(h);
         let w3 = hr.f32s(h);
-        let b3 = hr.f32s(1)[0];
+        let b3 = hr.f32s(1).first().copied().unwrap_or(f32::NAN);
         if hr.err || !b3.is_finite() || th.iter().any(|p| !(0.0..=1.0).contains(p))
             || w1.len() != h * seq * emb || w2.len() != h * h
             || w1.iter().chain(&w2).chain(&w3).chain(&b1).chain(&b2).any(|v| !v.is_finite())
@@ -343,9 +343,12 @@ impl OwwFeatures {
             return Err("не те файлы модели openWakeWord".into());
         }
         let mut r = Bin::new(&feat[4..]);
-        let floor = r.f32s(1)[0] as f64;
+        let floor = r.f32s(1).first().copied().unwrap_or(f32::NAN) as f64;
         let window = r.f32s(NFFT);
         let melmat = r.f32s(BINS * MELS);
+        if r.err || !floor.is_finite() || window.len() != NFFT || melmat.len() != BINS * MELS {
+            return Err("модель признаков повреждена".into());
+        }
         let mel_sparse = (0..MELS)
             .map(|m| {
                 let mut first = BINS;
@@ -366,6 +369,7 @@ impl OwwFeatures {
             .collect();
         let n = r.u32();
         let mut width = MELS;
+        let mut expected_ci = 1usize;
         let mut convs = vec![];
         let mut pools = vec![];
         for i in 1..=n {
@@ -373,6 +377,10 @@ impl OwwFeatures {
                 break;
             }
             let (co, ci, kh, kw) = (r.u32(), r.u32(), r.u32(), r.u32());
+            if co == 0 || ci == 0 || kh == 0 || kw == 0 || ci != expected_ci {
+                r.err = true;
+                break;
+            }
             let Some(nw) = co
                 .checked_mul(ci)
                 .and_then(|v| v.checked_mul(kh))
@@ -418,8 +426,13 @@ impl OwwFeatures {
                 out: vec![0.0; width * co],
                 act: true,
             });
+            expected_ci = co;
             match pool_after(i) {
                 Some((ph, pw)) => {
+                    if pw == 0 || width < pw {
+                        r.err = true;
+                        break;
+                    }
                     pools.push(Some(Pool {
                         ph,
                         pw,
@@ -434,7 +447,12 @@ impl OwwFeatures {
                 None => pools.push(None),
             }
         }
-        if r.err || (feat_compact && r.rest() != 0) || convs.len() != 20 || width != 1 {
+        if r.err
+            || (feat_compact && r.rest() != 0)
+            || convs.len() != 20
+            || width != 1
+            || convs.last().is_none_or(|c| c.co != 96)
+        {
             return Err("модель признаков повреждена".into());
         }
         convs.last_mut().unwrap().act = false;
@@ -657,11 +675,30 @@ impl MultiOww {
         self.feed_with_tuning(pcm, None)
     }
 
+    /// Переопределяет чувствительность всех фраз поверх общих признаков.
+    pub fn feed_all_with_tuning(
+        &mut self,
+        pcm: &[i16],
+        tuning: Option<crate::WakeTuning>,
+    ) -> Option<(usize, f32)> {
+        self.feed_matching_tuning(pcm, |_| tuning)
+    }
+
     /// Переопределяет чувствительность одной фразы поверх общих признаков.
     pub fn feed_with_tuning(
         &mut self,
         pcm: &[i16],
         tuning: Option<(usize, crate::WakeTuning)>,
+    ) -> Option<(usize, f32)> {
+        self.feed_matching_tuning(pcm, |idx| {
+            tuning.and_then(|(slot, value)| (slot == idx).then_some(value))
+        })
+    }
+
+    fn feed_matching_tuning(
+        &mut self,
+        pcm: &[i16],
+        tuning_for: impl Fn(usize) -> Option<crate::WakeTuning>,
     ) -> Option<(usize, f32)> {
         let mut best_hit: Option<(usize, f32)> = None;
         let heads = &mut self.heads;
@@ -676,11 +713,11 @@ impl MultiOww {
             let mut max_p = 0.0f32;
             let mut step_best: Option<(usize, f32)> = None;
             for (idx, head) in heads.iter_mut().enumerate() {
-                let hit = match tuning {
-                    Some((slot, value)) if slot == idx => {
+                let hit = match tuning_for(idx) {
+                    Some(value) => {
                         head.eval_with_minimum(&feats.ring, value.sensitivity, value.min_prob)
                     }
-                    _ => head.eval(&feats.ring, sens),
+                    None => head.eval(&feats.ring, sens),
                 };
                 max_p = max_p.max(head.last_prob);
                 if hit {
