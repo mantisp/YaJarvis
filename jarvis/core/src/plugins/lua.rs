@@ -127,6 +127,41 @@ impl Vm {
                 Ok(VmState::Continue)
             },
         )?;
+        // Не даём pcall/xpcall бесконечно глотать ошибку hook-таймаута или остановки плагина.
+        let stop_pc = stopped.clone();
+        let until_pc = deadline.clone();
+        let wall_pc = wall.clone();
+        let check_expired = lua.create_function(move |_, ()| {
+            if stop_pc.load(Ordering::Relaxed)
+                || Instant::now() > *until_pc.lock().unwrap()
+                || Instant::now() > *wall_pc.lock().unwrap()
+            {
+                return Err(mlua::Error::external(
+                    "Lua: вызов прерван или превышено время выполнения",
+                ));
+            }
+            Ok(())
+        })?;
+        lua.globals().set("__jarvis_check_deadline", check_expired)?;
+        lua.load(
+            r#"
+            local _pcall, _xpcall, _chk = pcall, xpcall, __jarvis_check_deadline
+            __jarvis_check_deadline = nil
+            function pcall(...)
+                _chk()
+                local res = table.pack(_pcall(...))
+                if not res[1] then _chk() end
+                return table.unpack(res, 1, res.n)
+            end
+            function xpcall(f, msgh, ...)
+                _chk()
+                local res = table.pack(_xpcall(f, msgh, ...))
+                if not res[1] then _chk() end
+                return table.unpack(res, 1, res.n)
+            end
+            "#,
+        )
+        .exec()?;
         let api = lua.create_table()?;
         let callbacks = api::Callbacks::default();
         let sockets = api::ws::Sockets::default();
@@ -367,13 +402,18 @@ impl Vm {
     fn budget(&self) {
         self.budget_for(20);
     }
-    fn tick(&self) {
+    fn tick(&self, stopped: &AtomicBool) {
         for (id, function) in api::due(&self.timers) {
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
             self.budget();
             if let Err(e) = function.call::<()>(()) {
                 self.ring.release();
                 self.timers.lock().unwrap().remove(&id);
-                log::info!("таймер Lua: {}", super::clip(&e.to_string(), 200));
+                if !stopped.load(Ordering::Relaxed) {
+                    log::info!("таймер Lua: {}", super::clip(&e.to_string(), 200));
+                }
             }
         }
     }
@@ -539,7 +579,7 @@ impl Script {
                     return;
                 }
                 while !stop.load(Ordering::Relaxed) {
-                    vm.tick();
+                    vm.tick(&stop);
                     let next = api::next_at(&vm.timers);
                     let req = match runtime.block_on(async {
                         match next {

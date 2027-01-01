@@ -294,8 +294,13 @@ pub async fn font_delete(State(app): State<App>, Path(id): Path<String>) -> Resp
 
 pub async fn font_file(State(app): State<App>, Path((id, file)): Path<(String, String)>) -> Response {
     let known = read(&app.data_dir, &id).is_some_and(|f| f.faces.iter().any(|x| x.file == file));
-    let kind = file.rsplit('.').next().and_then(mime);
-    let (true, Some(kind), Ok(bytes)) = (known, kind, fs::read(root(&app.data_dir).join(&id).join(&file))) else {
+    if !known {
+        return super::empty(StatusCode::NOT_FOUND);
+    }
+    let Some(kind) = file.rsplit('.').next().and_then(mime) else {
+        return super::empty(StatusCode::NOT_FOUND);
+    };
+    let Ok(bytes) = fs::read(root(&app.data_dir).join(&id).join(&file)) else {
         return super::empty(StatusCode::NOT_FOUND);
     };
     Response::builder()
