@@ -39,26 +39,29 @@ fn next_field<'a>(buf: &'a [u8], i: &mut usize) -> Option<(u64, u64, &'a [u8], u
             Some((field, wt, &[], v))
         }
         1 => {
-            if *i + 8 > buf.len() {
+            let end = i.checked_add(8)?;
+            if end > buf.len() {
                 return None;
             }
-            *i += 8;
+            *i = end;
             Some((field, wt, &[], 0))
         }
         2 => {
             let len = usize::try_from(read_varint(buf, i)?).ok()?;
-            if *i + len > buf.len() {
+            let end = i.checked_add(len)?;
+            if end > buf.len() {
                 return None;
             }
-            let slice = &buf[*i..*i + len];
-            *i += len;
+            let slice = &buf[*i..end];
+            *i = end;
             Some((field, wt, slice, 0))
         }
         5 => {
-            if *i + 4 > buf.len() {
+            let end = i.checked_add(4)?;
+            if end > buf.len() {
                 return None;
             }
-            *i += 4;
+            *i = end;
             Some((field, wt, &[], 0))
         }
         _ => None,
