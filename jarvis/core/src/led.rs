@@ -3258,9 +3258,7 @@ impl Leds {
                         }
                         st.frame();
                         if st.until.is_some_and(|u| Instant::now() >= u) {
-                            drop(st);
-                            inner.set_inner(Mode::Off, false);
-                            st = inner.st.lock().unwrap();
+                            inner.set_locked(&mut st, Mode::Off, false);
                             continue;
                         }
                         let interval = if st.station3.as_ref().is_some_and(|s| s.animating()) {
@@ -4207,6 +4205,10 @@ impl Inner {
 
     fn set_inner(&self, mode: Mode, force: bool) {
         let mut st = self.st.lock().unwrap();
+        self.set_locked(&mut st, mode, force);
+    }
+
+    fn set_locked(&self, st: &mut St, mode: Mode, force: bool) {
         if !force {
             st.phase = mode;
             st.preview_style = None;
