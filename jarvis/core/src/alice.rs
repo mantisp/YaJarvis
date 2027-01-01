@@ -358,18 +358,34 @@ fn vocalize_on(
 /// Что Алиса показывает на дисплее: Some(true) — свой таймер (отсчёт или звонок), Some(false) — ничего важного.
 /// None — строка не про это.
 pub(crate) fn display_timer(line: &str) -> Option<bool> {
-    // Play animations: [ кольцо ] [ дисплей ] [ кнопка ] source=…
-    let mut parts = line.split_once("Play animations:")?.1.split(']');
-    let display = parts.nth(1)?;
-    parts.next()?;
+    // Формат 4923786594: Play animations: [ кольцо ] [ дисплей ] [ кнопка ] source=…
+    // Формат factory-7 (Миди): Play animations: ring [...], oknix [...], clock [idle.scled]
+    let after = line.split_once("Play animations:")?.1;
+    let display = if let Some((_, rest)) = after.split_once("clock [") {
+        rest.split_once(']')?.0
+    } else {
+        let mut parts = after.split(']');
+        let display = parts.nth(1)?;
+        parts.next()?;
+        display
+    };
     Some(["timer_countdown", "ringing"].iter().any(|name| display.contains(name)))
 }
 
 /// Рисует ли Алиса на кольце: ответ, звонок, уведомление. Отсчёт таймера идёт долго, лампе он не мешает.
 /// None — строка не про это.
 pub(crate) fn ring_busy(line: &str) -> Option<bool> {
-    let ring = line.split_once("Play animations: [")?.1.split_once(']')?.0.trim();
-    Some(!matches!(ring.rsplit('/').next()?, "" | "idle.led" | "standby.led" | "deep_standby.led" | "timer_countdown"))
+    let after = line.split_once("Play animations:")?.1;
+    let bracket = if let Some((_, rest)) = after.split_once("ring [") {
+        rest
+    } else if let Some((_, rest)) = after.split_once('[') {
+        rest
+    } else {
+        return None;
+    };
+    let ring = bracket.split_once(']')?.0.trim();
+    let last = ring.split_whitespace().last().unwrap_or("");
+    Some(!matches!(last.rsplit('/').next()?, "" | "idle.led" | "standby.led" | "deep_standby.led" | "timer_countdown"))
 }
 
 /// Что Алиса показывала на дисплее последним: после перезапуска Джарвиса её таймер уже идёт.
@@ -416,7 +432,7 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
         on_line: Box<dyn Fn(&str) + Send + 'static>,
         cur: Option<(u64, BufReader<std::fs::File>)>,
         first: bool,
-        part: String,
+        part: Vec<u8>,
         dir_wd: i32,
         file_wd: i32,
     }
@@ -438,7 +454,7 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
                 on_line,
                 cur: None,
                 first: true,
-                part: String::new(),
+                part: Vec::new(),
                 dir_wd: -1,
                 file_wd: -1,
             }
@@ -505,11 +521,17 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
                 need_poll_fallback = true;
             }
             if let Some((_, rd)) = it.cur.as_mut() {
+                // Файл могли усечь (O_TRUNC) без смены inode — перематываем в начало.
+                if rd.stream_position().ok().is_some_and(|pos| st.len() < pos) {
+                    let _ = rd.seek(SeekFrom::Start(0));
+                    it.part.clear();
+                }
                 loop {
-                    match rd.read_line(&mut it.part) {
+                    match rd.read_until(b'\n', &mut it.part) {
                         Ok(0) | Err(_) => break,
-                        Ok(_) if it.part.ends_with('\n') => {
-                            (it.on_line)(&it.part);
+                        Ok(_) if it.part.ends_with(b"\n") => {
+                            let line = String::from_utf8_lossy(&it.part);
+                            (it.on_line)(&line);
                             it.part.clear();
                         }
                         Ok(_) => {} // строка ещё дописывается — ждём продолжения
@@ -876,6 +898,13 @@ mod tests {
             [ /system/vendor/quasar/ledpatterns/clock/alice_listening.binscled.zst ] source=onSDKState";
         assert_eq!([listening, ringing, counting, idle, "Toggle play/pause"].map(ring_busy),
             [Some(true), Some(true), Some(false), Some(false), None]);
+        // Миди factory-7: именованные слоты ring / oknix / clock.
+        let f7_listen = "Play animations: ring [/system/vendor/quasar/ledpatterns/ring/alice_listening.led], oknix [/system/vendor/quasar/ledpatterns/oknix/alice_listening.led], clock [idle.scled]";
+        let f7_think = "Play animations: ring [idle.led /system/vendor/quasar/ledpatterns/ring/alice_thinking.led], oknix [idle.led /system/vendor/quasar/ledpatterns/oknix/alice_thinking.led], clock [idle.scled]";
+        let f7_idle = "Play animations: ring [idle.led], oknix [idle.led], clock [idle.scled]";
+        let f7_timer = "Play animations: ring [idle.led], oknix [idle.led], clock [/system/vendor/quasar/ledpatterns/clock/timer_countdown.scled]";
+        assert_eq!([f7_listen, f7_think, f7_idle, f7_timer].map(ring_busy), [Some(true), Some(true), Some(false), Some(false)]);
+        assert_eq!([f7_listen, f7_think, f7_idle, f7_timer].map(display_timer), [Some(false), Some(false), Some(false), Some(true)]);
     }
 
     #[test]

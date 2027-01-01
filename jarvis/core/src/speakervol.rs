@@ -104,7 +104,7 @@ struct Vol {
     set: Option<i64>, // что попросили последним — пока шагаем к нему, панель показывает его
     set_at: Option<Instant>,
     busy: bool, // фоновый шагатель идёт к set
-    waiters: Vec<std::sync::mpsc::Sender<Result<i64, String>>>,
+    waiters: Vec<(i64, std::sync::mpsc::Sender<Result<i64, String>>)>,
     // Уровень, который насчитали сами: журнал Алисы пишет уровень не на каждую смену (Мини 3),
     // поэтому помним, какой уровень при каком проценте Master.
     last_stamp: String,
@@ -135,6 +135,7 @@ fn own_level_holds(own: &OwnLevel, pct: Option<i64>, stamp: &str) -> bool {
 
 static VOL: LazyLock<Mutex<Vol>> = LazyLock::new(Mutex::default);
 static LIVE_VOL: LazyLock<Mutex<Option<(f64, Instant)>>> = LazyLock::new(Mutex::default);
+static LIVE_VOL_CONNECTED: AtomicBool = AtomicBool::new(false);
 
 // Штатный распознаватель Алисы может услышать то же «тише»/«громче» чуть раньше
 // или позже spotcmd. Ждём его след в журнале, прежде чем отправлять свой запрос:
@@ -691,12 +692,20 @@ fn volume_changed(pct: i64) {
     }
 }
 
+pub fn set_live_volume_connected(connected: bool) {
+    LIVE_VOL_CONNECTED.store(connected, Ordering::Relaxed);
+    if !connected {
+        *LIVE_VOL.lock().unwrap() = None;
+    }
+}
+
 fn live_volume() -> Option<f64> {
+    let connected = LIVE_VOL_CONNECTED.load(Ordering::Relaxed);
     LIVE_VOL
         .lock()
         .unwrap()
         .as_ref()
-        .filter(|(_, at)| at.elapsed() < Duration::from_secs(15))
+        .filter(|(_, at)| connected || at.elapsed() < Duration::from_secs(15))
         .map(|(v, _)| *v)
 }
 
@@ -853,24 +862,42 @@ fn last_volume_in(path: &str) -> (Option<f64>, String) {
     parse_volume_line(&String::from_utf8_lossy(&buf))
 }
 
-/// Последняя строка «Changed volume to X» (ищем с конца, без регулярки): уровень 0..10 с половинками и время строки.
+/// Последняя строка уровня громкости в журналах Алисы (ищем с конца, без регулярки):
+/// поддерживает «Changed volume to 0.7» (0..1), «Volume to draw 20» (0..100, Миди factory-7)
+/// и «VQE changed volume to 2» (0..10, Миди factory-7).
 pub fn parse_volume_line(b: &str) -> (Option<f64>, String) {
-    let Some(i) = b.rfind(MARKER) else { return (None, String::new()) };
-    let num = &b[i + MARKER.len()..];
-    let num = &num[..num.find(['\r', '\n', ' ']).unwrap_or(num.len())];
-    let Ok(v) = num.parse::<f64>() else { return (None, String::new()) };
-    if !(0.0..=1.001).contains(&v) {
-        return (None, String::new());
+    const DRAW_MARKER: &str = "Volume to draw ";
+    const VQE_MARKER: &str = "VQE changed volume to ";
+    let extract_stamp = |pos: usize| {
+        let line = &b[b[..pos].rfind('\n').map_or(0, |j| j + 1)..pos];
+        line.split('[')
+            .filter_map(|s| s.split(']').next())
+            .find(|s| s.len() >= 19 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b' ' && s[..4].bytes().all(|c| c.is_ascii_digit()))
+            .unwrap_or("")
+            .to_string()
+    };
+    let parse_at = |marker: &str, max_raw: f64, scale: f64| -> Option<(usize, f64)> {
+        let i = b.rfind(marker)?;
+        let num = &b[i + marker.len()..];
+        let num = &num[..num.find(['\r', '\n', ' ', ',', ']']).unwrap_or(num.len())];
+        let v = num.parse::<f64>().ok()?;
+        if !(0.0..=max_raw).contains(&v) {
+            return None;
+        }
+        Some((i, ((v * scale) * 2.0).round() / 2.0))
+    };
+    let best = [
+        parse_at(MARKER, 1.001, 10.0),
+        parse_at(DRAW_MARKER, 100.1, 0.1),
+        parse_at(VQE_MARKER, 10.01, 1.0),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|(pos, _)| *pos);
+    match best {
+        Some((pos, level)) => (Some(level), extract_stamp(pos)),
+        None => (None, String::new()),
     }
-    let line = &b[b[..i].rfind('\n').map_or(0, |j| j + 1)..i];
-    // метка вида [2026-11-17 03:14:57.123]
-    let stamp = line
-        .split('[')
-        .filter_map(|s| s.split(']').next())
-        .find(|s| s.len() >= 19 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b' ' && s[..4].bytes().all(|c| c.is_ascii_digit()))
-        .unwrap_or("")
-        .to_string();
-    (Some((v * 20.0).round() / 2.0), stamp) // 0.55 → 5.5
 }
 
 fn parse_mini1_arg(arg: &str) -> Result<String, String> {
@@ -1513,16 +1540,64 @@ mod alarm_volume_tests {
         assert!(!should_fallback_mini1_direct(true, false, true));
     }
 
+    static VOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn verified_volume_waiter_propagates_errors() {
+        let _guard = VOL_TEST_LOCK.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let mut v = VOL.lock().unwrap();
+            v.waiters.clear();
             v.set = Some(3);
-            v.waiters.push(tx);
+            v.busy = true;
+            v.waiters.push((3, tx));
         }
-        finish_with(Err("aliced недоступен".into()));
+        assert!(finish_with(Err("aliced недоступен".into())));
         assert_eq!(rx.recv().unwrap(), Err("aliced недоступен".into()));
+    }
+
+    #[test]
+    fn finish_applied_keeps_newer_target_pending_and_notifies_only_matched_waiter() {
+        let _guard = VOL_TEST_LOCK.lock().unwrap();
+        let (tx5, rx5) = std::sync::mpsc::channel();
+        let (tx8, rx8) = std::sync::mpsc::channel();
+        {
+            let mut v = VOL.lock().unwrap();
+            v.waiters.clear();
+            v.busy = true;
+            v.set = Some(8);
+            v.waiters.push((5, tx5));
+            v.waiters.push((8, tx8));
+        }
+        assert!(!finish_applied(5));
+        assert_eq!(rx5.recv().unwrap(), Ok(5));
+        assert!(rx8.try_recv().is_err());
+        {
+            let v = VOL.lock().unwrap();
+            assert!(v.busy);
+            assert_eq!(v.own.as_ref().map(|o| o.level), Some(5));
+        }
+        assert!(finish_applied(8));
+        assert_eq!(rx8.recv().unwrap(), Ok(8));
+        {
+            let v = VOL.lock().unwrap();
+            assert!(!v.busy);
+            assert_eq!(v.own.as_ref().map(|o| o.level), Some(8));
+        }
+    }
+
+    #[test]
+    fn live_volume_confirmation_accepts_fast_change_and_exact_target() {
+        // Быстрое изменение live 4 -> 5 до возврата IPC: live0 снят до команды (4.0)
+        assert!(live_volume_confirmed(Some(4.0), Some(5.0), None));
+        assert!(!live_volume_confirmed(Some(4.0), Some(4.0), None));
+        // Абсолютная команда: подтверждается ТОЛЬКО достижение целевого уровня,
+        // а не запоздавший шаг от предыдущей команды (4 -> 5 при запросе 8).
+        assert!(live_volume_confirmed(Some(5.0), Some(5.0), Some(5.0)));
+        assert!(live_volume_confirmed(Some(4.0), Some(8.0), Some(8.0)));
+        assert!(!live_volume_confirmed(Some(4.0), Some(5.0), Some(8.0)));
+        assert!(!live_volume_confirmed(Some(4.0), Some(4.0), Some(5.0)));
     }
 }
 
@@ -1857,7 +1932,7 @@ pub fn set_volume_verified(lvl: i64) -> Result<i64, String> {
     let rx = {
         let mut v = VOL.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        v.waiters.push(tx);
+        v.waiters.push((clamped, tx));
         v.set = Some(clamped);
         v.set_at = Some(Instant::now());
         let start = !v.busy;
@@ -1902,70 +1977,125 @@ fn queue_alice_volume(lvl: i64) {
     }
 }
 
-fn finish() -> i64 {
+fn live_volume_confirmed(live0: Option<f64>, current: Option<f64>, target: Option<f64>) -> bool {
+    let Some(lv) = current else { return false };
+    if let Some(want) = target {
+        return (lv - want).abs() < 0.25;
+    }
+    live0.is_none_or(|l0| (lv - l0).abs() >= 0.25)
+}
+
+fn finish_applied(applied: i64) -> bool {
+    let pct = master_percent();
+    let (_, stamp) = alice_volume_log();
+    let mut v = VOL.lock().unwrap();
+    v.set_at = Some(Instant::now());
+    v.own = Some(OwnLevel { level: applied, pct, stamp });
+    if v.set.is_some_and(|want| want != applied) {
+        let mut keep = Vec::new();
+        for (want, tx) in v.waiters.drain(..) {
+            if want == applied {
+                let _ = tx.send(Ok(applied));
+            } else {
+                keep.push((want, tx));
+            }
+        }
+        v.waiters = keep;
+        return false;
+    }
+    v.busy = false;
+    for (_, tx) in v.waiters.drain(..) {
+        let _ = tx.send(Ok(applied));
+    }
+    true
+}
+
+fn finish_force(applied: i64) {
     let pct = master_percent();
     let (_, stamp) = alice_volume_log();
     let mut v = VOL.lock().unwrap();
     v.busy = false;
     v.set_at = Some(Instant::now());
-    let level = v.set.unwrap_or(0);
-    v.own = Some(OwnLevel { level, pct, stamp });
-    for tx in v.waiters.drain(..) {
-        let _ = tx.send(Ok(level));
+    v.own = Some(OwnLevel { level: applied, pct, stamp });
+    for (_, tx) in v.waiters.drain(..) {
+        let _ = tx.send(Ok(applied));
     }
-    level
 }
 
-fn finish_with(result: Result<i64, String>) {
+fn finish_with(result: Result<i64, String>) -> bool {
     match result {
-        Ok(_) => {
-            finish();
-        }
+        Ok(applied) => finish_applied(applied),
         Err(err) => {
             let mut v = VOL.lock().unwrap();
             v.busy = false;
             v.set_at = Some(Instant::now());
-            for tx in v.waiters.drain(..) {
+            for (_, tx) in v.waiters.drain(..) {
                 let _ = tx.send(Err(err.clone()));
             }
+            true
         }
     }
 }
 
 fn worker() {
     let Some(mut cur) = current_volume() else {
+        for _ in 0..8 {
+            let lvl = VOL.lock().unwrap().set.unwrap_or(0);
+            let res = match alice::text(&format!("громкость {lvl}"), true) {
+                Ok(()) => Ok(lvl),
+                Err(e) if crate::mini1::has_master() => mini1_direct_fallback(lvl),
+                Err(e) => Err(e),
+            };
+            if finish_with(res) {
+                return;
+            }
+        }
         let lvl = VOL.lock().unwrap().set.unwrap_or(0);
-        let res = match alice::text(&format!("громкость {lvl}"), true) {
-            Ok(()) => Ok(lvl),
-            Err(e) if crate::mini1::has_master() => mini1_direct_fallback(lvl),
-            Err(e) => Err(e),
-        };
-        finish_with(res);
+        finish_force(lvl);
         return;
     };
     for _ in 0..30 {
         let lvl = VOL.lock().unwrap().set.unwrap_or(0);
         if cur.round() as i64 == lvl {
-            finish();
-            return;
+            if finish_applied(lvl) {
+                return;
+            }
+            continue;
         }
         let (dir, word) = if cur > lvl as f64 { (-1.0, "тише") } else { (1.0, "громче") };
         let (_, stamp0) = alice_volume_log();
         let pct0 = master_percent();
+        // Снимаем live-уровень ДО отправки команды Алисе, чтобы не пропустить быстрое изменение во время IPC.
+        let live0 = live_volume();
         if let Err(e) = alice::text(word, true) {
             log::info!("громкость: {e}");
             if crate::mini1::has_master() {
-                finish_with(mini1_direct_fallback(lvl));
+                if !finish_with(mini1_direct_fallback(lvl)) {
+                    cur = lvl as f64;
+                    continue;
+                }
             } else {
                 finish_with(Err(e));
             }
             return;
         }
         let mut changed = false;
-        // до 2 с: журнал — каждые 50 мс, Master — раз в 250 мс, если журнал молчит
+        // до 2 с: live/журнал — каждые 50 мс, Master — раз в 250 мс, если журнал молчит
         for j in 0..40 {
+            if live_volume_confirmed(live0, live_volume(), None)
+                && let Some(lv) = live_volume()
+            {
+                cur = lv;
+                changed = true;
+                break;
+            }
             std::thread::sleep(Duration::from_millis(50));
-            if let (Some(v), stamp) = alice_volume_log()
+            if live_volume_confirmed(live0, live_volume(), None)
+                && let Some(lv) = live_volume()
+            {
+                cur = lv;
+                changed = true;
+            } else if let (Some(v), stamp) = alice_volume_log()
                 && stamp != stamp0
             {
                 cur = v;
@@ -1986,37 +2116,59 @@ fn worker() {
             log::info!("громкость: шаг «{word}» не сработал — прошу у Алисы «громкость {lvl}»");
             let (_, fb_stamp0) = alice_volume_log();
             let fb_pct0 = master_percent();
+            let fb_live0 = live_volume();
             if let Err(e) = alice::text(&format!("громкость {lvl}"), true) {
                 log::info!("громкость: {e}");
                 if crate::mini1::has_master() {
-                    finish_with(mini1_direct_fallback(lvl));
+                    if !finish_with(mini1_direct_fallback(lvl)) {
+                        cur = lvl as f64;
+                        continue;
+                    }
                 } else {
                     finish_with(Err(e));
                 }
                 return;
             }
-            if crate::mini1::has_master() {
-                let target_pct = direct_master_pct(lvl);
-                let (mut log_changed, mut master_changed) = (false, fb_pct0 == Some(target_pct));
-                for _ in 0..15 {
-                    std::thread::sleep(Duration::from_millis(100));
-                    if alice_volume_log().1 != fb_stamp0 {
-                        log_changed = true;
-                        break;
-                    }
-                    if let (Some(p), Some(p0)) = (master_percent(), fb_pct0)
-                        && p != p0
-                    {
-                        master_changed = true;
-                        break;
-                    }
+            let target_pct = direct_master_pct(lvl);
+            let (mut log_changed, mut master_changed) = (false, fb_pct0 == Some(target_pct));
+            for _ in 0..15 {
+                if live_volume_confirmed(fb_live0, live_volume(), Some(lvl as f64)) {
+                    log_changed = true;
+                    break;
                 }
-                if should_fallback_mini1_direct(true, log_changed, master_changed) {
-                    finish_with(mini1_direct_fallback(lvl));
-                    return;
+                std::thread::sleep(Duration::from_millis(100));
+                if live_volume_confirmed(fb_live0, live_volume(), Some(lvl as f64)) {
+                    log_changed = true;
+                    break;
+                }
+                if alice_volume_log().1 != fb_stamp0 {
+                    log_changed = true;
+                    break;
+                }
+                if let (Some(p), Some(p0)) = (master_percent(), fb_pct0)
+                    && p != p0
+                {
+                    master_changed = true;
+                    break;
                 }
             }
-            finish();
+            if crate::mini1::has_master() {
+                if should_fallback_mini1_direct(true, log_changed, master_changed) {
+                    if !finish_with(mini1_direct_fallback(lvl)) {
+                        cur = lvl as f64;
+                        continue;
+                    }
+                    return;
+                }
+            } else if !log_changed && !master_changed {
+                // Не записываем ложный v.own, если Алиса не подтвердила смену громкости.
+                finish_with(Err("Алиса не подтвердила смену громкости".into()));
+                return;
+            }
+            if !finish_applied(lvl) {
+                cur = lvl as f64;
+                continue;
+            }
             return;
         }
         if let Some(p) = master_percent() {
@@ -2028,7 +2180,7 @@ fn worker() {
             }
         }
     }
-    finish();
+    finish_force(cur.round().clamp(0.0, 10.0) as i64);
 }
 
 // Голос Джарвиса идёт через тот же регулятор Master, что и Алиса, но сам ещё усилен, чтобы его было слышно
@@ -2075,7 +2227,7 @@ pub fn speaker_level() -> f64 {
             let p = master_percent();
             let mut v = VOL.lock().unwrap();
             if let Some(p) = p {
-                v.pct = Some(p as f64 / 10.0);
+                v.pct = Some(master_level_from_pct(p));
             }
             v.pct_at = Some(Instant::now());
             v.pct_busy = false;
@@ -2508,6 +2660,12 @@ pcm.dmix_spk {
         assert_eq!(v, Some(5.5));
         assert_eq!(stamp, "2026-11-17 03:14:57.123");
         assert_eq!(parse_volume_line("Changed volume to 1.7\n").0, None);
+        // Миди factory-7: «VQE changed volume to N» и «Volume to draw N*10».
+        let f7 = "[18180:18360] [2026-12-29 21:52:28.428] [vqe] [info] VQE changed volume to 2\n\
+                  [18180:18317] [2026-12-29 21:52:28.428] [info] Volume to draw 25\n";
+        assert_eq!(parse_volume_line(f7), (Some(2.5), "2026-12-29 21:52:28.428".into()));
+        let f7_vqe = "[18180:18360] [2026-12-29 21:52:28.428] [vqe] [info] VQE changed volume to 6\n";
+        assert_eq!(parse_volume_line(f7_vqe), (Some(6.0), "2026-12-29 21:52:28.428".into()));
         assert!((voice_trim(3.0) - 1.0).abs() < 1e-9 && voice_trim(10.0) < 0.2);
     }
 

@@ -39,26 +39,29 @@ fn next_field<'a>(buf: &'a [u8], i: &mut usize) -> Option<(u64, u64, &'a [u8], u
             Some((field, wt, &[], v))
         }
         1 => {
-            if *i + 8 > buf.len() {
+            let end = i.checked_add(8)?;
+            if end > buf.len() {
                 return None;
             }
-            *i += 8;
+            *i = end;
             Some((field, wt, &[], 0))
         }
         2 => {
             let len = usize::try_from(read_varint(buf, i)?).ok()?;
-            if *i + len > buf.len() {
+            let end = i.checked_add(len)?;
+            if end > buf.len() {
                 return None;
             }
-            let slice = &buf[*i..*i + len];
-            *i += len;
+            let slice = &buf[*i..end];
+            *i = end;
             Some((field, wt, slice, 0))
         }
         5 => {
-            if *i + 4 > buf.len() {
+            let end = i.checked_add(4)?;
+            if end > buf.len() {
                 return None;
             }
-            *i += 4;
+            *i = end;
             Some((field, wt, &[], 0))
         }
         _ => None,
@@ -197,7 +200,12 @@ pub fn parse_stereo_volume_frame(frame: &[u8]) -> Option<(f64, bool)> {
 }
 
 #[cfg(unix)]
-fn watch_port(name: &'static str, port: u16, on_frame: impl Fn(&[u8]) + Send + 'static) {
+fn watch_port(
+    name: &'static str,
+    port: u16,
+    on_connected: impl Fn(bool) + Send + 'static,
+    on_frame: impl Fn(&[u8]) + Send + 'static,
+) {
     const MAX_FRAME: usize = 256 << 10;
     std::thread::Builder::new()
         .name(name.into())
@@ -208,6 +216,7 @@ fn watch_port(name: &'static str, port: u16, on_frame: impl Fn(&[u8]) + Send + '
                     std::thread::sleep(Duration::from_secs(5));
                     continue;
                 };
+                on_connected(true);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
                 let mut len_buf = [0u8; 4];
                 loop {
@@ -228,6 +237,7 @@ fn watch_port(name: &'static str, port: u16, on_frame: impl Fn(&[u8]) + Send + '
                     }
                     on_frame(&buf);
                 }
+                on_connected(false);
                 std::thread::sleep(Duration::from_secs(3));
             }
         })
@@ -239,16 +249,21 @@ pub fn spawn(music: Arc<Music>) {
     {
         let cfg = std::fs::read_to_string("/system/vendor/quasar/quasar.cfg").unwrap_or_default();
         let (iohub_port, stereo_port) = ports_from_cfg(&cfg);
-        watch_port("quasar-iohub", iohub_port, move |frame| {
+        watch_port("quasar-iohub", iohub_port, |_| {}, move |frame| {
             if let Some((id, track)) = parse_iohub_frame(frame) {
                 music.alice.lock().unwrap().apply_iohub_meta(&id, track);
             }
         });
-        watch_port("quasar-vol", stereo_port, |frame| {
-            if let Some((lvl, _muted)) = parse_stereo_volume_frame(frame) {
-                crate::speakervol::update_live_volume(lvl);
-            }
-        });
+        watch_port(
+            "quasar-vol",
+            stereo_port,
+            crate::speakervol::set_live_volume_connected,
+            |frame| {
+                if let Some((lvl, _muted)) = parse_stereo_volume_frame(frame) {
+                    crate::speakervol::update_live_volume(lvl);
+                }
+            },
+        );
     }
     #[cfg(not(unix))]
     let _ = music;
