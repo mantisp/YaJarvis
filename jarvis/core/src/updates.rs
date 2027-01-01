@@ -3,7 +3,7 @@ use crate::{
     plugins::{self, Host},
     settings::Store,
 };
-use jarvis_station::{FAILURE, IDENTITY, Image, MAX_BINARY, NEXT, PENDING, PREVIOUS, Pending};
+use jarvis_station::{FAILURE, IDENTITY, Image, MAX_BINARY, NEXT, PENDING, Pending};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -434,6 +434,7 @@ impl Updater {
                 file.flush().await.map_err(|e| e.to_string())?;
                 drop(file);
                 let (digest, image) = self.validate_binary(&path, Some(&candidate), module).await?;
+                self.stage_verified(&path, digest, image, module).await?;
                 if module.is_none()
                     && (std::env::var_os("JARVIS_READY_PATH").is_some()
                         || self.data.join("jarvisd.sh").is_file())
@@ -472,7 +473,7 @@ impl Updater {
                         self.update_script_companion("jarvisd.sh", sh_url, sh_digest).await;
                     }
                 }
-                self.stage_verified(&path, digest, image, module).await
+                Ok(())
             }
             .await;
             let _ = tokio::fs::remove_file(path).await;
@@ -603,29 +604,20 @@ impl Updater {
                 module: module.map(str::to_owned),
             };
             let next = self.data.join(NEXT);
-            let saved = self.data.join(PREVIOUS);
-            if saved.exists() {
-                std::fs::remove_file(saved)
-                    .or_else(|e| {
-                        if e.kind() == std::io::ErrorKind::NotFound {
-                            Ok(())
-                        } else {
-                            Err(e)
-                        }
-                    })
-                    .map_err(|e| e.to_string())?;
-            }
+            let part = self.data.join(format!("{NEXT}.part"));
             let copied = (|| -> std::io::Result<()> {
-                std::fs::copy(path, &next)?;
-                std::fs::File::open(&next)?.sync_all()?;
+                std::fs::copy(path, &part)?;
+                std::fs::File::open(&part)?.sync_all()?;
+                std::fs::rename(&part, &next)?;
                 jarvis_station::atomic(
                     &self.data.join(PENDING),
                     &serde_json::to_vec(&pending).map_err(std::io::Error::other)?,
                 )
             })();
             if let Err(error) = copied {
+                let _ = std::fs::remove_file(&part);
                 if !self.data.join(PENDING).exists() {
-                    let _ = std::fs::remove_file(next);
+                    let _ = std::fs::remove_file(&next);
                 }
                 return Err(error.to_string());
             }
