@@ -61,8 +61,9 @@ static int run_synthetic(int with_has_ref, int guard_in_between, int bad_offset,
     put32(code, getval + 0x0c - code_base, 0xbd400000u); /* ldr s0, [x0] */
     put32(code, getval + 0x10 - code_base, 0xd65f03c0u);
 
-    /* verify: ldrb w8, [x0, #4]; cbz w8, ...; adrp+add hasValue() */
+    /* verify: ldrb w8, [x0, #4]; cbz w8, .Lfail; ret (fast path); .Lfail: adrp+add hasValue() */
     put32(code, verify + 0x00 - code_base, 0x39401008u); /* ldrb w8, [x0, #4] */
+    put32(code, verify + 0x08 - code_base, 0xd65f03c0u); /* early ret before cold abort path */
     if (with_has_ref) {
         put32(code, verify + 0x20 - code_base, enc_adrp(verify + 0x20, has_addr, 3));
         put32(code, verify + 0x24 - code_base, enc_add_imm(has_addr, 3, 3));
