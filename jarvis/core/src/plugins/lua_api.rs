@@ -1206,7 +1206,11 @@ impl Udp {
                 }
             },
         };
-        if ip.is_loopback() || ip.is_unspecified() {
+        let canonical_ip = match ip {
+            IpAddr::V6(v) => v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v)),
+            v4 => v4,
+        };
+        if canonical_ip.is_loopback() || canonical_ip.is_unspecified() {
             return Err("UDP на саму колонку запрещён".into());
         }
         Ok(ip)
@@ -1321,6 +1325,7 @@ mod tls_tests {
         let mut udp = Udp::default();
         assert!(udp.send("10.0.0.5", 7777, b"x", &allowed).unwrap_err().contains("network_allow"));
         assert!(udp.send("127.0.0.1", 7777, b"x", &["127.0.0.0/8".into()]).unwrap_err().contains("колонку"));
+        assert!(udp.send("::ffff:127.0.0.1", 7777, b"x", &["::/0".into()]).unwrap_err().contains("колонку"));
         assert!(udp.send("192.168.1.2", 7777, &[0; UDP_MAX + 1], &allowed).is_err());
         assert!(udp.send("192.168.1.2", 0, b"x", &allowed).is_err());
         assert!(udp.target("192.168.1.2", &allowed).is_ok());

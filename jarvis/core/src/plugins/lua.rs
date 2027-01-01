@@ -127,6 +127,41 @@ impl Vm {
                 Ok(VmState::Continue)
             },
         )?;
+        // Не даём pcall/xpcall бесконечно глотать ошибку hook-таймаута или остановки плагина.
+        let stop_pc = stopped.clone();
+        let until_pc = deadline.clone();
+        let wall_pc = wall.clone();
+        let check_expired = lua.create_function(move |_, ()| {
+            if stop_pc.load(Ordering::Relaxed)
+                || Instant::now() > *until_pc.lock().unwrap()
+                || Instant::now() > *wall_pc.lock().unwrap()
+            {
+                return Err(mlua::Error::external(
+                    "Lua: вызов прерван или превышено время выполнения",
+                ));
+            }
+            Ok(())
+        })?;
+        lua.globals().set("__jarvis_check_deadline", check_expired)?;
+        lua.load(
+            r#"
+            local _pcall, _xpcall, _chk = pcall, xpcall, __jarvis_check_deadline
+            __jarvis_check_deadline = nil
+            function pcall(...)
+                _chk()
+                local res = table.pack(_pcall(...))
+                if not res[1] then _chk() end
+                return table.unpack(res, 1, res.n)
+            end
+            function xpcall(f, msgh, ...)
+                _chk()
+                local res = table.pack(_xpcall(f, msgh, ...))
+                if not res[1] then _chk() end
+                return table.unpack(res, 1, res.n)
+            end
+            "#,
+        )
+        .exec()?;
         let api = lua.create_table()?;
         let callbacks = api::Callbacks::default();
         let sockets = api::ws::Sockets::default();
