@@ -39,8 +39,11 @@ static int tt_is_nullable_float_getvalue(const struct ff_seg *segs, int count, u
     if (!cs) return 0;
     size_t coff = (size_t)(callee - cs->vaddr);
     for (size_t k = 0; k + 8 <= 0x18; k += 4) {
+        uint32_t cop = ff_u32(cs->data + coff + k);
+        /* Не переходим через границу функции, если встретили RET (AArch64 0xd65f03c0). */
+        if (cop == 0xd65f03c0u) break;
         uintptr_t verify = 0;
-        if (!tt_bl_target(callee + k, ff_u32(cs->data + coff + k), &verify)) continue;
+        if (!tt_bl_target(callee + k, cop, &verify)) continue;
         if (ff_u32(cs->data + coff + k + 4) != 0xbd400000u) continue; /* ldr s0, [x0] */
         const struct ff_seg *vs = tt_exec_seg(segs, count, verify, 0x40);
         if (!vs) continue;
@@ -49,6 +52,7 @@ static int tt_is_nullable_float_getvalue(const struct ff_seg *segs, int count, u
         int has_ldrb = 0, has_ref = 0;
         for (size_t j = 0; j + 4 <= vlim; j += 4) {
             uint32_t vo = ff_u32(vs->data + voff + j);
+            if (vo == 0xd65f03c0u) break;
             if ((vo & 0xffffffe0u) == 0x39401000u) has_ldrb = 1; /* ldrb wN, [x0, #4] */
             if (ff_a64_ref(vs->data, vs->vaddr, voff + j, has_str)) has_ref = 1;
         }
