@@ -679,11 +679,30 @@ impl MultiOww {
         self.feed_with_tuning(pcm, None)
     }
 
+    /// Переопределяет чувствительность всех фраз поверх общих признаков.
+    pub fn feed_all_with_tuning(
+        &mut self,
+        pcm: &[i16],
+        tuning: Option<crate::WakeTuning>,
+    ) -> Option<(usize, f32)> {
+        self.feed_matching_tuning(pcm, |_| tuning)
+    }
+
     /// Переопределяет чувствительность одной фразы поверх общих признаков.
     pub fn feed_with_tuning(
         &mut self,
         pcm: &[i16],
         tuning: Option<(usize, crate::WakeTuning)>,
+    ) -> Option<(usize, f32)> {
+        self.feed_matching_tuning(pcm, |idx| {
+            tuning.and_then(|(slot, value)| (slot == idx).then_some(value))
+        })
+    }
+
+    fn feed_matching_tuning(
+        &mut self,
+        pcm: &[i16],
+        tuning_for: impl Fn(usize) -> Option<crate::WakeTuning>,
     ) -> Option<(usize, f32)> {
         let mut best_hit: Option<(usize, f32)> = None;
         let heads = &mut self.heads;
@@ -704,11 +723,11 @@ impl MultiOww {
             let mut max_p = 0.0f32;
             let mut step_best: Option<(usize, f32)> = None;
             for (idx, head) in heads.iter_mut().enumerate() {
-                let hit = match tuning {
-                    Some((slot, value)) if slot == idx => {
+                let hit = match tuning_for(idx) {
+                    Some(value) => {
                         head.eval_with_minimum(&feats.ring, value.sensitivity, value.min_prob)
                     }
-                    _ => head.eval(&feats.ring, sens),
+                    None => head.eval(&feats.ring, sens),
                 };
                 max_p = max_p.max(head.last_prob);
                 if hit {
