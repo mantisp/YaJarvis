@@ -117,7 +117,7 @@ fn inspect_archive<R: Read + std::io::Seek>(zr: &mut zip::ZipArchive<R>) -> Resu
     let mut nested_manifests: Vec<(usize, String)> = Vec::new();
     for i in 0..zr.len() {
         let f = zr.by_index(i).map_err(|e| e.to_string())?;
-        let name = f.name().replace('\\', "/");
+        let name = f.name().map_err(|e| e.to_string())?.replace('\\', "/");
         let base = name.rsplit('/').next().unwrap_or("");
         if f.is_dir() || base.starts_with("__MACOSX") || name.contains("/__MACOSX/") || name.starts_with("__MACOSX/") {
             continue;

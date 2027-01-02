@@ -364,6 +364,9 @@ fn wait_ready(child: &mut Child, ready: &Path, version: &str) -> io::Result<bool
 }
 
 fn terminate(child: &mut Child) {
+    if child.try_wait().is_ok_and(|status| status.is_some()) {
+        return;
+    }
     #[cfg(unix)]
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);

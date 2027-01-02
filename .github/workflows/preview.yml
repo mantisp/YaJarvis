@@ -8,7 +8,7 @@ jobs:
   station:
     strategy:
       matrix:
-        arch: [arm64, armv7]
+        arch: [arm64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,17 +20,26 @@ jobs:
       - name: Install dependencies for the panel built by build.sh
         if: ${{ !startsWith(github.ref_name, 'preview-build/voice-') }}
         run: npm ci
-      - run: rustup update stable
+      - run: rustup update stable && rustup component add clippy
       - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf armv7-unknown-linux-gnueabihf
       - if: ${{ matrix.arch == 'armv7' && !startsWith(github.ref_name, 'preview-build/core-') }}
         run: sudo apt-get install -y libclang-dev
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.15.2
+      - name: Verify combined clippy, workspace tests, and C helpers before build
+        run: |
+          npm run build:panel
+          gcc -O2 -Wall -Wextra -Werror -o /tmp/tts-timings-fix station/tests/tts_timings_fix.c && /tmp/tts-timings-fix
+          gcc -O2 -Wall -Wextra -Werror -o /tmp/flac-fix station/tests/flac_fix.c && /tmp/flac-fix
+          cd jarvis
+          cargo clippy --locked --workspace --all-targets --all-features --exclude jarvis-setup -- -A warnings -A clippy::all -D clippy::correctness
+          cargo test --locked --workspace --all-features --exclude jarvis-setup
       - run: sh build.sh
         env:
-          VERSION: 0.10.0
-          REPO: ${{ github.repository }}
+          VERSION: 0.12.0-midi.1
+          REPO: newfpv/YaJarvis
+          JARVIS_UI: ${{ github.workspace }}/build/ui/panel
           STATION_ARCHES: ${{ matrix.arch }}
           STATION_CORE_ONLY: ${{ startsWith(github.ref_name, 'preview-build/core-') && '1' || '0' }}
           STATION_PLUGIN_IDS: ${{ startsWith(github.ref_name, 'preview-build/voice-') && 'vpn chatgpt' || '' }}

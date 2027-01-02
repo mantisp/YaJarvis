@@ -1631,16 +1631,32 @@ async fn portal_cancel_handler(State(mgr): State<Arc<WifiSetupManager>>) -> Resp
 
 async fn portal_rebind_alice_handler(
     State(mgr): State<Arc<WifiSetupManager>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     Json(req): Json<crate::web::sale_prep::RebindAliceReq>,
 ) -> Response {
-    crate::web::sale_prep::execute_alice_rebind(mgr.maintenance.clone(), mgr.clone(), req, true).await
+    crate::web::sale_prep::execute_alice_rebind(
+        mgr.maintenance.clone(),
+        mgr.clone(),
+        req,
+        true,
+        Some(peer.ip()),
+    )
+    .await
 }
 
 async fn portal_sale_prep_handler(
     State(mgr): State<Arc<WifiSetupManager>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     Json(req): Json<crate::web::sale_prep::PrepareForSaleReq>,
 ) -> Response {
-    crate::web::sale_prep::execute_sale_prep(mgr.maintenance.clone(), mgr.clone(), req, true).await
+    crate::web::sale_prep::execute_sale_prep(
+        mgr.maintenance.clone(),
+        mgr.clone(),
+        req,
+        true,
+        Some(peer.ip()),
+    )
+    .await
 }
 
 pub fn portal_router(mgr: Arc<WifiSetupManager>, allow_loopback: bool) -> Router {

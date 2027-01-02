@@ -139,6 +139,7 @@ fn headers(opts: Option<Table>) -> mlua::Result<HeaderMap> {
             if matches!(
                 k,
                 "host"
+                    | "x-jarvis"
                     | "connection"
                     | "upgrade"
                     | "content-length"
@@ -195,6 +196,7 @@ pub(super) fn install(
                     &f.plugin_id,
                     f.is_service,
                     &f.tls_roots,
+                    &allowed,
                     &cache,
                     true,
                 )?;

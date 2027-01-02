@@ -300,12 +300,26 @@ remove_autostart() {
     return "$rc"
 }
 
+pid_matches_jarvis() {
+    p="$1"
+    case "$p" in
+        ''|*[!0-9]*|0|1) return 1 ;;
+    esac
+    [ -d "/proc/$p" ] || return 1
+    exe=$(readlink "/proc/$p/exe" 2>/dev/null || true)
+    cmd=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)
+    case "$exe $cmd" in
+        *jarvisd*|*jarvis-supervisor*|*jarvis-vqe*) return 0 ;;
+    esac
+    return 1
+}
+
 stop() {
     pids=""
     for f in "$LOOP" "$PID" "$VQE_PID"; do
         if [ -f "$f" ]; then
             p=$(cat "$f" 2>/dev/null)
-            if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            if pid_matches_jarvis "$p" && kill -0 "$p" 2>/dev/null; then
                 kill "$p" 2>/dev/null
                 pids="$pids $p"
             fi
@@ -316,7 +330,7 @@ stop() {
         while [ "$i" -lt 5 ]; do
             alive=0
             for p in $pids; do
-                if kill -0 "$p" 2>/dev/null; then
+                if pid_matches_jarvis "$p" && kill -0 "$p" 2>/dev/null; then
                     alive=1
                     break
                 fi
@@ -327,7 +341,7 @@ stop() {
         done
         killed=0
         for p in $pids; do
-            if kill -0 "$p" 2>/dev/null; then
+            if pid_matches_jarvis "$p" && kill -0 "$p" 2>/dev/null; then
                 kill -9 "$p" 2>/dev/null
                 killed=1
             fi

@@ -760,6 +760,158 @@ fn network_rule(raw: &str) -> Option<NetworkRule> {
     }
 }
 
+/// Запрещённые заголовки для HTTP/TTS-запросов из Lua-плагинов (как в lua_ws.rs + защита X-Jarvis).
+pub(crate) fn forbidden_plugin_header(raw_name: &str) -> bool {
+    if raw_name.is_empty()
+        || raw_name.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0 || b.is_ascii_whitespace())
+    {
+        return true;
+    }
+    let k = raw_name.to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "host"
+            | "x-jarvis"
+            | "connection"
+            | "upgrade"
+            | "content-length"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "expect"
+            | "keep-alive"
+    ) || k.starts_with("proxy-")
+}
+
+/// Непубличный/служебный IP (loopback, LAN, link-local, CGNAT, multicast, unspecified), включая IPv4-mapped IPv6.
+pub(crate) fn is_non_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+                || (a == 0)
+                || (a >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_global_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+fn is_local_lan_hostname(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    !h.is_empty()
+        && (!h.contains('.')
+            || [".local", ".lan", ".home", ".home.arpa", ".internal"]
+                .iter()
+                .any(|tail| h.ends_with(tail)))
+}
+
+fn is_loopback_or_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_loopback_or_link_local(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Явно ли разрешён конкретный IP-адрес в `network_allow` (через CIDR, IP-хост или IP-origin).
+pub(crate) fn ip_explicitly_allowed(ip: IpAddr, allowed: &[String]) -> bool {
+    let canonical = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        other => other,
+    };
+    allowed.iter().filter_map(|raw| network_rule(raw)).any(|rule| match rule {
+        NetworkRule::Cidr(net, prefix) => ip_in_cidr(canonical, net, prefix),
+        NetworkRule::Host(name) => name.trim_matches(['[', ']']).parse::<IpAddr>().ok() == Some(canonical),
+        NetworkRule::Origin(origin) => reqwest::Url::parse(&origin)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            == Some(canonical),
+        NetworkRule::Suffix(_) => false,
+    })
+}
+
+/// Post-DNS защита от DNS-rebinding SSRF для сетевых клиентов плагинов.
+/// Блокирует резолв публичных доменов в loopback / link-local / LAN, если IP не одобрен явно.
+pub(crate) struct SafePluginResolver {
+    allowed: Vec<String>,
+}
+
+impl SafePluginResolver {
+    pub(crate) fn new(allowed: &[String]) -> Self {
+        Self { allowed: allowed.to_vec() }
+    }
+}
+
+impl reqwest::dns::Resolve for SafePluginResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allowed = self.allowed.clone();
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "DNS не вернул ни одного адреса",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let local_name = is_local_lan_hostname(&host);
+            let localhost_rule = host.eq_ignore_ascii_case("localhost")
+                && allowed.iter().filter_map(|r| network_rule(r)).any(|rule| match rule {
+                    NetworkRule::Host(h) => h == "localhost",
+                    NetworkRule::Origin(o) => reqwest::Url::parse(&o)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|s| s.eq_ignore_ascii_case("localhost")))
+                        .unwrap_or(false),
+                    _ => false,
+                });
+            for addr in &addrs {
+                let ip = addr.ip();
+                if !is_non_global_ip(ip) || ip_explicitly_allowed(ip, &allowed) {
+                    continue;
+                }
+                if localhost_rule && ip.is_loopback() {
+                    continue;
+                }
+                // Локальные .local/.lan имена допускают только частные LAN-IP (не loopback/link-local/metadata).
+                if local_name && !is_loopback_or_link_local(ip) {
+                    continue;
+                }
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("DNS-ответ {ip} для «{host}» запрещён политикой network_allow"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 pub(crate) fn permitted_host(host: &str, origin: &str, allowed: &[String]) -> bool {
     let host = host.to_ascii_lowercase();
     let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
@@ -862,6 +1014,16 @@ impl Manifest {
         self.validate_realtime()?;
         if self.name.trim().is_empty() {
             return Err("у плагина нет name".into());
+        }
+        if !self.homepage.is_empty() {
+            let hp = self.homepage.trim();
+            let valid_hp = reqwest::Url::parse(hp)
+                .ok()
+                .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+                && !hp.chars().any(|c| c.is_control() || c.is_whitespace());
+            if !valid_hp {
+                return Err("homepage плагина должен быть корректным http:// или https:// адресом".into());
+            }
         }
         if !["lua", "module", "rust"].contains(&self.kind.as_str()) {
             return Err(if matches!(self.kind.as_str(), "js" | "native") {
@@ -1495,7 +1657,7 @@ pub struct Host {
     pub(crate) wake_access_active: AtomicBool,
     self_weak: std::sync::OnceLock<std::sync::Weak<Host>>,
     builtins: Mutex<BTreeMap<String, Arc<builtin::Builtin>>>,
-    tts_clients: Mutex<BTreeMap<String, (Value, reqwest::Client)>>,
+    tts_clients: Mutex<BTreeMap<String, (Value, Vec<String>, reqwest::Client)>>,
     tts_stream_plugins: Mutex<std::collections::BTreeSet<String>>,
     yandex_accounts: Mutex<Option<Value>>,
     /// Плагин VPN запустился или остановился: адрес туннеля уже другой.
@@ -2490,16 +2652,16 @@ impl Host {
             return Err(PluginTtsOpenError::Other(error.to_owned()));
         }
         let client = self
-            .plugin_tts_http_client(id, &route, &tls_roots)
+            .plugin_tts_http_client(id, &route, &tls_roots, &allowed)
             .map_err(PluginTtsOpenError::Other)?;
 
         for _ in 0..4 {
             let mut req = client.request(method.clone(), url.clone());
             for (k, v) in &headers {
-                if k.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                if forbidden_plugin_header(k)
                     || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
                 {
-                    return Err(PluginTtsOpenError::Other("Потоковый TTS: недопустимый символ в заголовке".into()));
+                    return Err(PluginTtsOpenError::Other("Потоковый TTS: запрещённый или некорректный заголовок".into()));
                 }
                 req = req.header(k.as_str(), v.as_str());
             }
@@ -2552,15 +2714,23 @@ impl Host {
         Err(PluginTtsOpenError::Other("Потоковый TTS: слишком много redirect".into()))
     }
 
-    fn plugin_tts_http_client(&self, id: &str, route: &Value, tls_roots: &[String]) -> Result<reqwest::Client, String> {
+    fn plugin_tts_http_client(
+        &self,
+        id: &str,
+        route: &Value,
+        tls_roots: &[String],
+        allowed: &[String],
+    ) -> Result<reqwest::Client, String> {
         let mut g = self.tts_clients.lock().unwrap();
-        if let Some((prev, client)) = g.get(id)
-            && prev == route
+        if let Some((prev_route, prev_allowed, client)) = g.get(id)
+            && prev_route == route
+            && prev_allowed == allowed
         {
             return Ok(client.clone());
         }
         let mut builder = reqwest::Client::builder()
             .no_proxy()
+            .dns_resolver(Arc::new(SafePluginResolver::new(allowed)))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(8))
             .pool_idle_timeout(Duration::from_secs(90))
@@ -2593,7 +2763,7 @@ impl Host {
             );
         }
         let client = builder.build().map_err(|e| e.to_string())?;
-        g.insert(id.to_owned(), (route.clone(), client.clone()));
+        g.insert(id.to_owned(), (route.clone(), allowed.to_vec(), client.clone()));
         Ok(client)
     }
 

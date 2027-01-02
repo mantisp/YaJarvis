@@ -620,11 +620,12 @@ impl Resampler {
     }
 }
 
-fn build_stream_client(route: &Value) -> Result<reqwest::Client, String> {
+fn build_stream_client(route: &Value, allowed: &[String]) -> Result<reqwest::Client, String> {
     // Без общего `.timeout(...)`: потоковый MP3 читается минуты подряд по мере воспроизведения.
     // Ограничиваем только установку TCP-соединения и паузу между входящими чанками (`read_timeout`).
     let mut builder = reqwest::Client::builder()
         .no_proxy()
+        .dns_resolver(Arc::new(crate::plugins::SafePluginResolver::new(allowed)))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(20))
@@ -794,7 +795,7 @@ impl Mp3StreamPlayer {
         let settings = self.host.upgrade().map(|h| h.settings(&self.plugin_id)).unwrap_or_default();
         let allowed = crate::plugins::effective_network_allow(&self.allowed_static, &self.allowed_from_settings, &settings);
         let url = permitted_url(raw_url, &allowed)?;
-        let client = build_stream_client(&route)?;
+        let client = build_stream_client(&route, &allowed)?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let was_playing = self.state.lock().unwrap().playing;
         let fade_in_ms = match self.task.lock().unwrap().take() {

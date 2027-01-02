@@ -103,6 +103,9 @@ pub fn allowed_backup_path(rel: &str) -> bool {
             .strip_suffix(".json")
             .is_some_and(|id| is_valid_plugin_id(id) && !is_embedded_voice_id(id));
     }
+    if let Some(rest) = rel.strip_prefix("panel/") {
+        return !rest.is_empty();
+    }
     if let Some(rest) = rel.strip_prefix("plugins/") {
         let Some((id, sub)) = rest.split_once('/') else {
             return false;
@@ -125,7 +128,10 @@ pub fn allowed_backup_path(rel: &str) -> bool {
 }
 
 pub fn is_secret_path(rel: &str) -> bool {
-    matches!(rel, "settings.json" | "plugins.json" | RESTORE_PLUGINS_FILE)
+    matches!(
+        rel,
+        "settings.json" | "plugins.json" | RESTORE_PLUGINS_FILE | "panel/notes.json"
+    )
         || rel.starts_with("profile-memory/")
         || rel.starts_with("plugins-data/")
         || rel.starts_with("chatgpt-chat")

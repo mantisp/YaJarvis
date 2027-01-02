@@ -19,7 +19,7 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -48,7 +48,17 @@ fn take_attempt(fails: &mut HashMap<IpAddr, Fail>, ip: IpAddr, now: Instant) -> 
     Ok(())
 }
 
-/// bcrypt занимает поток на доли секунды, а потоков у колонки восемь, и ими же играет звук.
+static MAINT_FAILS: LazyLock<Mutex<HashMap<IpAddr, Fail>>> = LazyLock::new(Mutex::default);
+
+/// Ограничение перебора пароля на maintenance-эндпоинтах (в т.ч. открытый Wi-Fi captive-портал).
+pub(crate) fn take_maintenance_attempt(ip: IpAddr) -> Result<(), Duration> {
+    take_attempt(&mut MAINT_FAILS.lock().unwrap_or_else(|p| p.into_inner()), ip, Instant::now())
+}
+
+pub(crate) fn clear_maintenance_attempts(ip: IpAddr) {
+    MAINT_FAILS.lock().unwrap_or_else(|p| p.into_inner()).remove(&ip);
+}
+
 /// Место занято, пока bcrypt не досчитает, даже если браузер уже оборвал запрос.
 async fn hashing<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     static TURNS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
@@ -289,15 +299,7 @@ pub async fn login(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Socket
         Ok(None) => return reply(StatusCode::UNAUTHORIZED, json!({"error": "Настройки входа изменились. Войдите заново"})),
         Err(e) => return session_storage_error(e),
     };
-    adopt_home(&app, req.password);
     with_cookie(ok(), session_cookie(&token, https))
-}
-
-/// Колонки с одинаковым паролем панели — один дом (ключ из пароля, без кодов). В фоне: PBKDF2
-/// на колонке занимает доли секунды, вход не ждёт.
-fn adopt_home(app: &App, password: String) {
-    let app = app.clone();
-    tokio::spawn(async move { crate::multiroom::house::adopt_password(&app, password, false).await; });
 }
 
 pub async fn logout(State(app): State<App>, req: Request) -> Response {
@@ -367,7 +369,6 @@ pub async fn setup(State(app): State<App>, headers: HeaderMap, req: Request) -> 
         }
         Err(e) => return password_storage_error(e),
     }
-    adopt_home(&app, req.password);
     after_settings_saved(&app, h, https, json!({"ok": true}), "Пароль сохранён. Чтобы продолжить, войдите в панель.").await
 }
 
@@ -424,7 +425,6 @@ pub async fn change_password(State(app): State<App>, req: Request) -> Response {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return bad(e.to_string()),
         Err(e) => return password_storage_error(e),
     }
-    adopt_home(&app, req.new);
     after_settings_saved(&app, h, https, json!({"ok": true}), "Пароль сохранён. Чтобы продолжить, войдите в панель.").await
 }
 

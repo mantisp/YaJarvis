@@ -1004,7 +1004,7 @@ fn parse_and_verify_backup(
     let mut data_entries = BTreeMap::new();
     for i in 0..zr.len() {
         let f = zr.by_index(i).map_err(|e| e.to_string())?;
-        let name = f.name().replace('\\', "/");
+        let name = f.name().map_err(|e| e.to_string())?.replace('\\', "/");
         if f.is_dir() {
             continue;
         }
@@ -1664,8 +1664,9 @@ async fn stage_restore(
 d=/data/opt/jarvisd; s={stage}
 {STOP_OLD_JARVIS_SH}
 cp -rf "$s/backup/." "$d/"
-chmod 600 "$d/settings.json" "$d/plugins.json" "$d/restore-plugins.json" 2>/dev/null || true
-chmod 600 "$d"/plugins-data/*.json "$d"/plugins/*/data.json 2>/dev/null || true
+chmod 600 "$d/settings.json" "$d/plugins.json" "$d/restore-plugins.json" "$d/panel/notes.json" 2>/dev/null || true
+chmod 600 "$d"/chatgpt-chat* "$d"/profile-memory/* "$d"/plugins-data/*.json "$d"/plugins/*/data.json 2>/dev/null || true
+find "$d/plugins" -path '*/data/*' -type f -exec chmod 600 {{}} + 2>/dev/null || true
 sync
 "$d/jarvisd.sh" start"#
     );
@@ -2019,8 +2020,9 @@ fn install_script(
     let restore_block = if has_backup {
         r#"if [ -d "$s/backup" ]; then
     cp -rf "$s/backup/." "$d/"
-    chmod 600 "$d/settings.json" "$d/plugins.json" "$d/restore-plugins.json" 2>/dev/null || true
-    chmod 600 "$d"/plugins-data/*.json "$d"/plugins/*/data.json 2>/dev/null || true
+    chmod 600 "$d/settings.json" "$d/plugins.json" "$d/restore-plugins.json" "$d/panel/notes.json" 2>/dev/null || true
+    chmod 600 "$d"/chatgpt-chat* "$d"/profile-memory/* "$d"/plugins-data/*.json "$d"/plugins/*/data.json 2>/dev/null || true
+    find "$d/plugins" -path '*/data/*' -type f -exec chmod 600 {} + 2>/dev/null || true
 fi"#
     } else {
         ""

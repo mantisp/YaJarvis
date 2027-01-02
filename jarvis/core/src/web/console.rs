@@ -4,7 +4,7 @@ use super::{App, bad, ok, reply};
 use axum::{
     Json,
     body::{Body, Bytes},
-    extract::{Query, Request, State},
+    extract::{ConnectInfo, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
@@ -15,6 +15,7 @@ use serde_json::json;
 use std::{
     collections::{HashMap, VecDeque},
     convert::Infallible,
+    net::SocketAddr,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
@@ -508,8 +509,9 @@ fn spawn_pty_session(
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
 
+    let parent_pid = unsafe { libc::getpid() };
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -517,6 +519,9 @@ fn spawn_pty_session(
                 return Err(std::io::Error::last_os_error());
             }
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGHUP);
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
             Ok(())
         });
     }
@@ -550,6 +555,27 @@ fn spawn_pty_session(
                 if reader_sess.terminated.load(Ordering::Acquire) {
                     break;
                 }
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let pr = unsafe { libc::poll(&mut pfd, 1, 200) };
+                if pr < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                if pr == 0 {
+                    continue;
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    break;
+                }
+                if (pfd.revents & (libc::POLLIN | libc::POLLHUP)) == 0 {
+                    continue;
+                }
                 let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
                 if n < 0 {
                     if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -579,7 +605,26 @@ pub struct CreateReq {
     rows: Option<u16>,
 }
 
-pub async fn create(State(app): State<App>, body: Option<Json<CreateReq>>) -> Response {
+fn require_local(peer: SocketAddr) -> Option<Response> {
+    if super::local_ip(peer.ip()) {
+        None
+    } else {
+        log::warn!("консоль: отклонён нелокальный запрос с {}", peer.ip());
+        Some(reply(
+            StatusCode::FORBIDDEN,
+            json!({"error": "Интерактивная консоль доступна только из локальной сети"}),
+        ))
+    }
+}
+
+pub async fn create(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Option<Json<CreateReq>>,
+) -> Response {
+    if let Some(resp) = require_local(peer) {
+        return resp;
+    }
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let (cols, rows) = clamp_size(req.cols, req.rows);
 
@@ -653,9 +698,13 @@ impl Drop for StreamState {
 
 pub async fn stream(
     State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Query(query): Query<HashMap<String, String>>,
     req: Request,
 ) -> Response {
+    if let Some(resp) = require_local(peer) {
+        return resp;
+    }
     let Some(id) = query.get("id").map(String::as_str).filter(|s| !s.is_empty()) else {
         return bad("Не передан id сессии");
     };
@@ -725,7 +774,13 @@ pub struct InputReq {
     text: Option<String>,
 }
 
-pub async fn input(Json(req): Json<InputReq>) -> Response {
+pub async fn input(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<InputReq>,
+) -> Response {
+    if let Some(resp) = require_local(peer) {
+        return resp;
+    }
     let bytes = match decode_input_bytes(req.data.as_deref(), req.text.as_deref()) {
         Ok(b) => b,
         Err(msg) => return bad(msg),
@@ -773,7 +828,13 @@ pub struct ResizeReq {
     rows: Option<u16>,
 }
 
-pub async fn resize(Json(req): Json<ResizeReq>) -> Response {
+pub async fn resize(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<ResizeReq>,
+) -> Response {
+    if let Some(resp) = require_local(peer) {
+        return resp;
+    }
     let Some(session) = lookup_session(req.id.trim()) else {
         return reply(StatusCode::NOT_FOUND, json!({"error": "Сессия консоли не найдена"}));
     };
@@ -802,7 +863,13 @@ pub struct CloseReq {
     id: String,
 }
 
-pub async fn close(Json(req): Json<CloseReq>) -> Response {
+pub async fn close(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<CloseReq>,
+) -> Response {
+    if let Some(resp) = require_local(peer) {
+        return resp;
+    }
     let removed = SESSIONS.lock().unwrap().remove(req.id.trim());
     if let Some(session) = removed {
         let _ = tokio::task::spawn_blocking(move || session.terminate()).await;

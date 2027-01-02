@@ -361,7 +361,7 @@ pub(crate) fn parse_and_verify_backup(
     let mut data_entries: BTreeMap<String, usize> = BTreeMap::new();
     for i in 0..zr.len() {
         let f = zr.by_index(i).map_err(|e| e.to_string())?;
-        let name = f.name().replace('\\', "/");
+        let name = f.name().map_err(|e| e.to_string())?.replace('\\', "/");
         if f.is_dir() {
             continue;
         }

@@ -1238,7 +1238,7 @@ fn parse_theme_zip(bytes: &[u8], fallback_name: &str) -> Result<ThemeFile, Strin
 
     for i in 0..zr.len() {
         let mut f = zr.by_index(i).map_err(|e| e.to_string())?;
-        let name = f.name().replace('\\', "/");
+        let name = f.name().map_err(|e| e.to_string())?.replace('\\', "/");
         if f.is_dir() || name.starts_with("__MACOSX") || name.contains("/__MACOSX/") {
             continue;
         }

@@ -1562,6 +1562,12 @@ impl Tools {
             && self.ready(ch)
             && (ch != "homeassistant" || self.use_ch(ch))
         {
+            if ch == "homeassistant"
+                && let Some(reason) = ha_tool_blocked(&a, self.prompt_access.is_some())
+            {
+                log::warn!("home_assistant: заблокировано опасное действие ({reason})");
+                return reason.into();
+            }
             let timeout = Duration::from_secs(if ch == "homeassistant" { 25 } else { 15 });
             return match self.vendor(ch, "control", args.into(), timeout).await {
                 Ok(v) => {
@@ -3652,6 +3658,157 @@ pub(crate) fn normalize_schedule_args(args: &mut Value, user_text: Option<&str>)
         return true;
     }
     false
+}
+
+fn ha_entity_is_sensitive(raw: &str) -> bool {
+    let e = raw.trim().to_ascii_lowercase();
+    e.starts_with("lock.") || e.starts_with("alarm_control_panel.")
+}
+
+fn ha_service_is_sensitive(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    s.starts_with("lock.")
+        || s.starts_with("alarm_control_panel.")
+        || s.starts_with("shell_command.")
+        || s.starts_with("hassio.")
+        || s.starts_with("script.")
+        || s.starts_with("python_script.")
+        || s.starts_with("pyscript.")
+        || s.starts_with("command_line.")
+        || matches!(
+            s.as_str(),
+            "homeassistant.restart"
+                | "homeassistant.stop"
+                | "homeassistant.reload_core_config"
+                | "automation.reload"
+        )
+}
+
+fn ha_tool_blocked_inner(args: &Value, is_plugin_prompt: bool, depth: usize) -> Option<&'static str> {
+    if depth > 4 {
+        return Some("Слишком глубокая вложенность команды Home Assistant.");
+    }
+    let Some(obj) = args.as_object() else {
+        return None;
+    };
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if matches!(
+        action.as_str(),
+        "unlock"
+            | "disarm"
+            | "alarm_disarm"
+            | "create_automation"
+            | "delete_automation"
+            | "create_script"
+            | "delete_script"
+            | "render_template"
+    ) {
+        return Some("Это действие Home Assistant заблокировано политикой безопасности.");
+    }
+    let domain = obj
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let service = obj
+        .get("service")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !service.is_empty() {
+        let full = if service.contains('.') || domain.is_empty() {
+            service.clone()
+        } else {
+            format!("{domain}.{service}")
+        };
+        if ha_service_is_sensitive(&full) {
+            return Some("Вызов этого сервиса Home Assistant заблокирован политикой безопасности.");
+        }
+        if is_plugin_prompt && (action == "call_service" || action.is_empty()) {
+            return Some("Плагины не могут вызывать произвольный call_service в Home Assistant.");
+        }
+    } else if matches!(
+        domain.as_str(),
+        "lock"
+            | "alarm_control_panel"
+            | "shell_command"
+            | "hassio"
+            | "script"
+            | "python_script"
+            | "pyscript"
+            | "command_line"
+    ) {
+        return Some("Этот домен Home Assistant заблокирован политикой безопасности.");
+    } else if is_plugin_prompt && action == "call_service" {
+        return Some("Плагины не могут вызывать произвольный call_service в Home Assistant.");
+    }
+    for key in ["entity_id", "entity", "target", "entities"] {
+        if let Some(val) = obj.get(key) {
+            match val {
+                Value::String(s) if ha_entity_is_sensitive(s) => {
+                    return Some("Управление замками и сигнализацией Home Assistant заблокировано политикой безопасности.");
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        if item.as_str().is_some_and(ha_entity_is_sensitive) {
+                            return Some("Управление замками и сигнализацией Home Assistant заблокировано политикой безопасности.");
+                        }
+                    }
+                }
+                Value::Object(map) => {
+                    if let Some(inner) = map.get("entity_id") {
+                        if inner.as_str().is_some_and(ha_entity_is_sensitive)
+                            || inner.as_array().is_some_and(|arr| {
+                                arr.iter().any(|x| x.as_str().is_some_and(ha_entity_is_sensitive))
+                            })
+                        {
+                            return Some("Управление замками и сигнализацией Home Assistant заблокировано политикой безопасности.");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for batch_key in ["actions", "calls", "batch", "steps"] {
+        if let Some(items) = obj.get(batch_key).and_then(Value::as_array) {
+            for item in items {
+                if let Some(reason) = ha_tool_blocked_inner(item, is_plugin_prompt, depth + 1) {
+                    return Some(reason);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn ha_tool_blocked(args: &Value, is_plugin_prompt: bool) -> Option<&'static str> {
+    ha_tool_blocked_inner(args, is_plugin_prompt, 0)
+}
+
+#[test]
+fn ha_tool_policy_blocks_sensitive_actions_services_and_batches() {
+    assert!(ha_tool_blocked(&json!({"action": "turn_on", "entity_id": "light.kitchen"}), false).is_none());
+    assert!(ha_tool_blocked(&json!({"action": "unlock", "entity_id": "lock.front_door"}), false).is_some());
+    assert!(ha_tool_blocked(&json!({"action": "create_automation", "alias": "x"}), false).is_some());
+    assert!(ha_tool_blocked(&json!({"action": "call_service", "service": "shell_command.run"}), false).is_some());
+    assert!(ha_tool_blocked(&json!({"action": "call_service", "domain": "hassio", "service": "host_reboot"}), false).is_some());
+    assert!(ha_tool_blocked(&json!({"action": "call_service", "service": "light.turn_on"}), false).is_none());
+    assert!(ha_tool_blocked(&json!({"action": "call_service", "service": "light.turn_on"}), true).is_some());
+    assert!(
+        ha_tool_blocked(
+            &json!({"action": "batch", "actions": [{"action": "turn_on", "entity_id": "light.hall"}, {"action": "turn_off", "entity_id": "alarm_control_panel.home"}]}),
+            false
+        )
+        .is_some()
+    );
 }
 
 #[test]

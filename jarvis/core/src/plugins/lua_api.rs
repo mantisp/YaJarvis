@@ -141,7 +141,8 @@ fn resolve_http_client(
     plugin_id: &str,
     is_service: bool,
     tls_roots: &[String],
-    cached_client: &Mutex<Option<(Value, reqwest::Client)>>,
+    allowed: &[String],
+    cached_client: &Mutex<Option<(Value, Vec<String>, reqwest::Client)>>,
     http1_only: bool,
 ) -> mlua::Result<reqwest::Client> {
     let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
@@ -159,11 +160,12 @@ fn resolve_http_client(
         return Err(fail(error));
     }
     let mut g = cached_client.lock().unwrap();
-    if let Some((prev, client)) = &*g && *prev == route {
+    if let Some((prev, prev_allowed, client)) = &*g && *prev == route && prev_allowed.as_slice() == allowed {
         return Ok(client.clone());
     }
     let mut builder = reqwest::Client::builder()
         .no_proxy()
+        .dns_resolver(Arc::new(crate::plugins::SafePluginResolver::new(allowed)))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(if is_service { 5 } else { 8 }))
         .timeout(Duration::from_secs(if is_service { 10 } else { 25 }))
@@ -197,7 +199,7 @@ fn resolve_http_client(
         builder = builder.http1_only();
     }
     let client = builder.build().map_err(fail)?;
-    *g = Some((route, client.clone()));
+    *g = Some((route, allowed.to_vec(), client.clone()));
     Ok(client)
 }
 // Do not accept sparse arrays, extra keys, strings or floating-point values.
@@ -250,7 +252,7 @@ struct Fetcher {
     plugin_id: String,
     is_service: bool,
     tls_roots: Vec<String>,
-    client: Arc<Mutex<Option<(Value, reqwest::Client)>>>,
+    client: Arc<Mutex<Option<(Value, Vec<String>, reqwest::Client)>>>,
 }
 
 struct FetchRequest {
@@ -328,10 +330,17 @@ impl Fetcher {
         };
         let headers: BTreeMap<String, String> = given("headers")
             .map(|v| serde_json::from_value(v.clone())).transpose().map_err(fail)?.unwrap_or_default();
+        for (k, v) in &headers {
+            if crate::plugins::forbidden_plugin_header(k)
+                || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            {
+                return Err(fail("запрещённый или некорректный HTTP-заголовок"));
+            }
+        }
         if headers.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
             content_type = None;
         }
-        let client = resolve_http_client(&self.host, &self.runtime, &self.plugin_id, self.is_service, &self.tls_roots, &self.client, false)?;
+        let client = resolve_http_client(&self.host, &self.runtime, &self.plugin_id, self.is_service, &self.tls_roots, &allowed, &self.client, false)?;
         Ok(FetchRequest { client, url, allowed, method, timeout, headers, content_type, body, base64 })
     }
 
@@ -572,17 +581,18 @@ pub fn install(
         let tls_roots = m.tls_roots.clone();
         let is_service = super::super::modules::official_lua_service(&m.id)
             && host.upgrade().is_some_and(|h| h.official(&m.id));
-        let cached_client: Arc<Mutex<Option<(Value, reqwest::Client)>>> = Arc::new(Mutex::new(None));
+        let cached_client: Arc<Mutex<Option<(Value, Vec<String>, reqwest::Client)>>> = Arc::new(Mutex::new(None));
         if is_service {
             let host = host.clone();
             let runtime = runtime.clone();
             let plugin_id = plugin_id.clone();
             let cached_client = cached_client.clone();
             let tls_roots = tls_roots.clone();
+            let allowed_static_chk = allowed_static.clone();
             api.set(
                 "network_check",
                 lua.create_function(move |_, ()| {
-                    resolve_http_client(&host, &runtime, &plugin_id, true, &tls_roots, &cached_client, false)?;
+                    resolve_http_client(&host, &runtime, &plugin_id, true, &tls_roots, &allowed_static_chk, &cached_client, false)?;
                     Ok(true)
                 })?,
             )?;

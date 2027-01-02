@@ -1,9 +1,15 @@
 use super::{App, bad, reply};
-use axum::{Json, extract::State, http::StatusCode, response::Response};
+use axum::{
+    Json,
+    extract::{ConnectInfo, State},
+    http::StatusCode,
+    response::Response,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
     fs,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -440,6 +446,7 @@ async fn verify_maintenance_password(
     ctx: &MaintenanceCtx,
     password: String,
     allow_empty_when_unset: bool,
+    peer_ip: Option<IpAddr>,
 ) -> Result<(), Response> {
     let hash = ctx.store.with(|s| s.password_hash.clone());
     if hash.is_empty() {
@@ -448,8 +455,20 @@ async fn verify_maintenance_password(
         }
         return Err(reply(StatusCode::FORBIDDEN, json!({"error": "Неверный пароль"})));
     }
+    if let Some(ip) = peer_ip
+        && let Err(wait) = super::auth::take_maintenance_attempt(ip)
+    {
+        return Err(reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error": format!("Слишком много попыток. Подождите {}s", wait.as_secs().max(1))}),
+        ));
+    }
     if !super::auth::verify(password, hash).await {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
         return Err(reply(StatusCode::FORBIDDEN, json!({"error": "Неверный пароль"})));
+    }
+    if let Some(ip) = peer_ip {
+        super::auth::clear_maintenance_attempts(ip);
     }
     Ok(())
 }
@@ -459,11 +478,12 @@ pub(crate) async fn execute_sale_prep(
     wifi_setup: std::sync::Arc<crate::wifi_ap::WifiSetupManager>,
     req: PrepareForSaleReq,
     allow_empty_when_unset: bool,
+    peer_ip: Option<IpAddr>,
 ) -> Response {
     if !req.confirm {
         return bad("Подтвердите сброс галочкой");
     }
-    if let Err(resp) = verify_maintenance_password(&ctx, req.password.clone(), allow_empty_when_unset).await {
+    if let Err(resp) = verify_maintenance_password(&ctx, req.password.clone(), allow_empty_when_unset, peer_ip).await {
         return resp;
     }
 
@@ -551,11 +571,12 @@ pub(crate) async fn execute_alice_rebind(
     wifi_setup: std::sync::Arc<crate::wifi_ap::WifiSetupManager>,
     req: RebindAliceReq,
     allow_empty_when_unset: bool,
+    peer_ip: Option<IpAddr>,
 ) -> Response {
     if !req.confirm {
         return bad("Подтвердите сброс привязки галочкой");
     }
-    if let Err(resp) = verify_maintenance_password(&ctx, req.password.clone(), allow_empty_when_unset).await {
+    if let Err(resp) = verify_maintenance_password(&ctx, req.password.clone(), allow_empty_when_unset, peer_ip).await {
         return resp;
     }
 
@@ -630,24 +651,32 @@ pub(crate) async fn execute_alice_rebind(
     }
 }
 
-pub async fn prepare_for_sale(State(app): State<App>, Json(req): Json<PrepareForSaleReq>) -> Response {
+pub async fn prepare_for_sale(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<PrepareForSaleReq>,
+) -> Response {
     let ctx = MaintenanceCtx {
         store: app.store.clone(),
         plugins: app.plugins.clone(),
         data_dir: app.data_dir.clone(),
         sale_prep_lock: app.sale_prep_lock.clone(),
     };
-    execute_sale_prep(ctx, app.wifi_setup.clone(), req, false).await
+    execute_sale_prep(ctx, app.wifi_setup.clone(), req, false, Some(peer.ip())).await
 }
 
-pub async fn rebind_alice(State(app): State<App>, Json(req): Json<RebindAliceReq>) -> Response {
+pub async fn rebind_alice(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<RebindAliceReq>,
+) -> Response {
     let ctx = MaintenanceCtx {
         store: app.store.clone(),
         plugins: app.plugins.clone(),
         data_dir: app.data_dir.clone(),
         sale_prep_lock: app.sale_prep_lock.clone(),
     };
-    execute_alice_rebind(ctx, app.wifi_setup.clone(), req, false).await
+    execute_alice_rebind(ctx, app.wifi_setup.clone(), req, false, Some(peer.ip())).await
 }
 
 // Keep unused imports clean across platforms where only serde_json::Map or PathBuf is used in one cfg.
@@ -1070,9 +1099,11 @@ pub(super) mod tests {
     async fn handler_rejects_missing_confirm_and_wrong_password() {
         let hash = bcrypt::hash("correct-pass", 4).unwrap();
         let (app, _dir) = test_app(hash);
+        let peer = ConnectInfo(SocketAddr::from(([127, 0, 0, 91], 40000)));
 
         let no_confirm = prepare_for_sale(
             State(app.clone()),
+            peer,
             Json(PrepareForSaleReq {
                 password: "correct-pass".into(),
                 confirm: false,
@@ -1086,6 +1117,7 @@ pub(super) mod tests {
 
         let wrong_pw = prepare_for_sale(
             State(app.clone()),
+            peer,
             Json(PrepareForSaleReq {
                 password: "wrong-pass".into(),
                 confirm: true,
@@ -1099,6 +1131,7 @@ pub(super) mod tests {
 
         let rebind_no_confirm = rebind_alice(
             State(app.clone()),
+            peer,
             Json(RebindAliceReq {
                 password: "correct-pass".into(),
                 confirm: false,
@@ -1109,6 +1142,7 @@ pub(super) mod tests {
 
         let rebind_wrong_pw = rebind_alice(
             State(app),
+            peer,
             Json(RebindAliceReq {
                 password: "wrong-pass".into(),
                 confirm: true,
@@ -1116,5 +1150,6 @@ pub(super) mod tests {
         )
         .await;
         assert_eq!(rebind_wrong_pw.status(), StatusCode::FORBIDDEN);
+        super::super::auth::clear_maintenance_attempts(peer.0.ip());
     }
 }
