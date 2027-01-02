@@ -218,6 +218,9 @@ impl Proxy {
     }
 
     async fn check_failover(&self, host: &Host, offset: &mut usize) {
+        if !crate::net::ready() {
+            return;
+        }
         let (active, candidates) = self.store.with(|s| (s.vless.clone(), failover_candidates(s)));
         if candidates.is_empty() {
             return;
