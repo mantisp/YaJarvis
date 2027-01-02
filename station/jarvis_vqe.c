@@ -1084,7 +1084,8 @@ static int member_uint(const char *obj, const char *key, unsigned int max, unsig
     if (!p || !isdigit((unsigned char)*p)) return 0;
     char *end;
     unsigned long v = strtoul(p, &end, 10);
-    if (v > max || !strchr(",}", *skip_ws(end))) return 0;
+    char next = *skip_ws(end);
+    if (v > max || (next != ',' && next != '}')) return 0;
     *out = (unsigned int)v;
     return 1;
 }
@@ -1365,8 +1366,10 @@ static mic_stat_t g_mic_stat;
 static void mic_stat_write(const mic_stat_t *ms, uint32_t mics, unsigned int rate) {
     char tmp[64];
     snprintf(tmp, sizeof(tmp), "%s.tmp", STAT_PATH);
-    FILE *f = fopen(tmp, "w");
-    if (!f) return;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); return; }
     fprintf(f, "# jarvis-vqe mics=%u rate=%u block_ms=500\n", mics, rate);
     for (int k = 0; k < ms->len; k++) {
         int i = (ms->pos - ms->len + k + STAT_BLOCKS) % STAT_BLOCKS;

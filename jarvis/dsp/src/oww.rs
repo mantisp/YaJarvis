@@ -194,14 +194,15 @@ impl OwwHead {
         }
         let mut hr = Bin::new(&head[4..]);
         let (seq, emb, h) = (hr.u32(), hr.u32(), hr.u32());
+        if !(1..=40).contains(&seq) || emb != 96 || !(1..=256).contains(&h) {
+            return Err("Неверные размеры классификатора openWakeWord".into());
+        }
         let expected_head_len = if head_compact {
             16 + 4 * (10 + 5 * h + 1) + 2 * (h * seq * emb + h * h)
         } else {
             16 + 4 * (10 + h * seq * emb + h * h + 3 * h + 1)
         };
-        if !(1..=40).contains(&seq) || emb != 96 || !(1..=256).contains(&h)
-            || head.len() != expected_head_len
-        {
+        if head.len() != expected_head_len {
             return Err("Неверные размеры классификатора openWakeWord".into());
         }
         let th = hr.f32s(10);
@@ -382,7 +383,7 @@ impl OwwFeatures {
                 break;
             }
             let (co, ci, kh, kw) = (r.u32(), r.u32(), r.u32(), r.u32());
-            if co == 0 || ci == 0 || kh == 0 || kw == 0 || ci != expected_ci {
+            if co == 0 || co > 512 || ci == 0 || kh == 0 || kh > 16 || kw == 0 || kw > 16 || ci != expected_ci {
                 r.err = true;
                 break;
             }
@@ -400,7 +401,10 @@ impl OwwFeatures {
                 r.f32s(nw) // [co][ci][kh][kw]
             };
             let b = r.f32s(co);
-            if r.err || raw.len() != nw || b.len() != co {
+            if r.err || raw.len() != nw || b.len() != co
+                || raw.iter().any(|v| !v.is_finite())
+                || b.iter().any(|v| !v.is_finite())
+            {
                 r.err = true;
                 break;
             }
@@ -414,7 +418,18 @@ impl OwwFeatures {
                     }
                 }
             }
-            let row_len = width * ci;
+            let Some(row_len) = width.checked_mul(ci) else {
+                r.err = true;
+                break;
+            };
+            let Some(rows_len) = kh.checked_mul(row_len) else {
+                r.err = true;
+                break;
+            };
+            let Some(out_len) = width.checked_mul(co) else {
+                r.err = true;
+                break;
+            };
             convs.push(Conv {
                 co,
                 ci,
@@ -425,10 +440,10 @@ impl OwwFeatures {
                 win: width,
                 wout: width,
                 row_len,
-                rows: vec![0.0; kh * row_len],
+                rows: vec![0.0; rows_len],
                 filled: 0,
                 head: 0,
-                out: vec![0.0; width * co],
+                out: vec![0.0; out_len],
                 act: true,
             });
             expected_ci = co;

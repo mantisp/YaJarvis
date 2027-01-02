@@ -1325,7 +1325,7 @@ struct Live {
 const REFRESH: Duration = Duration::from_millis(100);
 const LIVE_FRAME: Duration = Duration::from_millis(33);
 /// Как часто сверяем яркость двух контроллеров дисплея Миди.
-const DRIVE_CHECK: Duration = Duration::from_secs(1);
+const DRIVE_CHECK: Duration = Duration::from_millis(500);
 /// Запись яркости теряется по дороге к контроллеру, а файл помнит её как удачную. Поэтому повторяем.
 const DRIVE_REPEAT: Duration = Duration::from_secs(10);
 
@@ -1390,8 +1390,9 @@ impl Drive {
         self.last_alice = Some(alice);
         self.checked = Some(now);
         let read = |p: &PathBuf| fs::read_to_string(p).ok()?.trim().parse::<u8>().ok();
+        let repeat = self.written.is_none_or(|at| now.saturating_duration_since(at) >= DRIVE_REPEAT);
         if let Some(full) = &self.full
-            && read(full).is_some_and(|v| v != u8::MAX)
+            && (read(full).is_some_and(|v| v != u8::MAX) || (!alice && repeat))
         {
             let _ = fs::write(full, u8::MAX.to_string());
         }
@@ -1417,7 +1418,6 @@ impl Drive {
         let level = drive_level(self.seen, levels, alice);
         let levels = level.map_or(levels, |v| [v; 2]);
         self.seen = Some(levels);
-        let repeat = self.written.is_none_or(|at| now.saturating_duration_since(at) >= DRIVE_REPEAT);
         if level.is_some() || repeat {
             self.written = Some(now);
             for (path, level) in self.paths.iter().zip(levels) {
@@ -1628,9 +1628,9 @@ impl Display {
 
     pub fn restore(&mut self) {
         self.live = None;
-        if let Some(drive) = &mut self.drive {
-            drive.restore();
-        }
+        // НЕ вызываем drive.restore() при обычном окончании клипа/смене режима: иначе аппаратный
+        // ток контроллеров (3-0037/3-0021) каждый раз падает до старого значения Алисы (5–6),
+        // а на следующем кадре Drive::balance(false) скачком возвращает его в 255.
         if let Some(saved) = self.saved.take() {
             let values = self.channels.iter().zip(saved)
                 .filter_map(|(path, value)| Some((path.as_ref()?, value?)));
@@ -1639,6 +1639,14 @@ impl Display {
             }
         }
         self.last_frame = None;
+    }
+
+    /// Полный возврат дисплея и аппаратного тока Алисе — вызывать только при выходе из процесса/потока.
+    pub fn release_for_exit(&mut self) {
+        self.restore();
+        if let Some(drive) = &mut self.drive {
+            drive.restore();
+        }
     }
 
     /// Сбросить снимок дисплея без восстановления старых сегментов (когда часы ведёт сам Джарвис).

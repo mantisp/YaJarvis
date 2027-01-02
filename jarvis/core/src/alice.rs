@@ -750,23 +750,39 @@ pub(crate) fn present() -> bool {
 
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn is_factory_midi_running() -> bool {
-    voice_daemon_processes().any(|(_, launcher)| launcher == Launcher::FactoryMidi)
+    static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, running)) = *cache
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return running;
+    }
+    let running = voice_daemon_processes().any(|(_, launcher)| launcher == Launcher::FactoryMidi);
+    *cache = Some((Instant::now(), running));
+    running
 }
 
 const CLOCK_SETTINGS: &str = "/data/quasar/data/clock_display_settings.dat";
 
-/// Настройки часов прошивки: рисует ли Алиса время сама.
+/// Настройки часов прошивки: рисует ли Алиса время сама. `None` — файл временно битый/недописан.
+fn firmware_clock_on_opt(raw: &str) -> Option<bool> {
+    let v = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    Some(["isClockOn", "clockEnabled"].iter().all(|k| v.get(*k).and_then(|x| x.as_bool()) != Some(false)))
+}
+
+#[cfg(test)]
 fn firmware_clock_on(raw: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return true };
-    ["isClockOn", "clockEnabled"].iter().all(|k| v.get(*k).and_then(|x| x.as_bool()) != Some(false))
+    firmware_clock_on_opt(raw).unwrap_or(true)
 }
 
 /// Есть ли запущенная Алиса, чьи часы ещё активны по настройкам прошивки.
 pub(crate) fn alice_owns_clock() -> bool {
-    present() && std::fs::read_to_string(CLOCK_SETTINGS).map_or(true, |raw| firmware_clock_on(&raw))
+    present() && std::fs::read_to_string(CLOCK_SETTINGS).ok().and_then(|raw| firmware_clock_on_opt(&raw)).unwrap_or(true)
 }
 
 /// То же с 2-секундным кэшем без побочной отправки команды выключения часов.
+/// При временном сбое чтения/парсинга неатомарно перезаписываемого файла сохраняет прежнее значение,
+/// чтобы не сбрасывать аппаратный ток дисплея Миди в [6, 6] на 2 секунды.
 pub(crate) fn alice_owns_clock_cached() -> bool {
     static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
     let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
@@ -775,7 +791,16 @@ pub(crate) fn alice_owns_clock_cached() -> bool {
     {
         return owns;
     }
-    let owns = alice_owns_clock();
+    let prev = cache.map(|(_, owns)| owns);
+    let owns = if !present() {
+        false
+    } else {
+        match std::fs::read_to_string(CLOCK_SETTINGS) {
+            Ok(raw) => firmware_clock_on_opt(&raw).unwrap_or_else(|| prev.unwrap_or(true)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => prev.unwrap_or(true),
+        }
+    };
     *cache = Some((Instant::now(), owns));
     owns
 }

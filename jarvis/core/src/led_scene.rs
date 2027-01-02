@@ -53,6 +53,7 @@ pub struct Ambient {
     read_at: Option<Instant>,
     k: Option<f64>,
     lux: Option<f64>,
+    dark_glitch: u8,
     fade: Option<(Instant, f64, f64)>,
     calibration: crate::settings::BrightnessCalibration,
 }
@@ -81,13 +82,13 @@ impl Ambient {
                 let _ = std::fs::write(&en, "1");
             }
         }
-        Self { path, read_at: None, k: None, lux: None, fade: None, calibration: Default::default() }
+        Self { path, read_at: None, k: None, lux: None, dark_glitch: 0, fade: None, calibration: Default::default() }
     }
 
     /// Без датчика (колонки без него, тесты).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn none() -> Self {
-        Self { path: None, read_at: None, k: None, lux: None, fade: None, calibration: Default::default() }
+        Self { path: None, read_at: None, k: None, lux: None, dark_glitch: 0, fade: None, calibration: Default::default() }
     }
 
     pub fn available(&self) -> bool {
@@ -113,6 +114,7 @@ impl Ambient {
             // Пересчитать по свежему замеру, а не ждать, пока освещение само изменится.
             self.read_at = None;
             self.lux = None;
+            self.dark_glitch = 0;
             self.k = None;
             self.fade = None;
         }
@@ -131,14 +133,25 @@ impl Ambient {
     }
 
     fn adjust(&mut self, now: Instant, lux: f64) {
-        let prev = self.lux.replace(lux);
         self.read_at = Some(now);
-        // У Миди в темноте бывают одиночные отсчёты 1,45 лк между нулями.
-        if lux > 0.0 && lux <= 2.0 && prev == Some(0.0) { return; }
+        // У Миди (ltr308als) в темноте бывают одиночные и двойные шумовые отсчёты 1,45 лк между нулями.
+        // Не перезаписываем self.lux до подтверждения 3 подряд отсчётами (1,5 с).
+        if lux > 0.0 && lux <= 2.0 && self.lux == Some(0.0) {
+            self.dark_glitch = self.dark_glitch.saturating_add(1);
+            if self.dark_glitch < 3 {
+                return;
+            }
+        } else {
+            self.dark_glitch = 0;
+        }
+        self.lux = Some(lux);
         let want = calibrated_factor(lux, self.calibration);
         let from = *self.k.get_or_insert(want);
         let target = self.fade.map_or(from, |(_, _, to)| to);
-        if (target * 255.0).round() != (want * 255.0).round() {
+        // Гистерезис (deadband) убирает «пилу» на ±1 шаг АЦП в полумраке; края (темнота/максимум) проходят всегда.
+        let at_edge = want <= DARK_FACTOR + 0.005 || want >= 0.995;
+        let deadband = if at_edge { 0.0 } else { 0.035 };
+        if (target - want).abs() > deadband && (target * 255.0).round() != (want * 255.0).round() {
             self.fade = (want != from).then_some((now, from, want));
         }
     }

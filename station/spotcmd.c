@@ -20,6 +20,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -354,6 +355,15 @@ static int clear_dir_files(const char *dir_path) {
     return 0;
 }
 
+static char g_tuned_temp_dir[512];
+
+static void cleanup_tuned_dir(void) {
+    if (!g_tuned_temp_dir[0]) return;
+    clear_dir_files(g_tuned_temp_dir);
+    rmdir(g_tuned_temp_dir);
+    g_tuned_temp_dir[0] = '\0';
+}
+
 static const char *prepare_tuned_model(const char *src_dir, char *out_dir, size_t out_sz) {
     float stop_thr = parse_thr_env("JARVIS_SPOT_STOP_THR");
     float pause_thr = parse_thr_env("JARVIS_SPOT_PAUSE_THR");
@@ -412,15 +422,18 @@ static const char *prepare_tuned_model(const char *src_dir, char *out_dir, size_
     if (stop_slot < 0 && pause_slot < 0) return NULL;
 
     struct stat st;
-    const char *chosen = (stat("/tmp/jarvisd", &st) == 0 && S_ISDIR(st.st_mode))
-        ? "/tmp/jarvisd/spotcmd-model"
-        : "/tmp/jarvis-spotcmd-model";
-    if (snprintf(out_dir, out_sz, "%s", chosen) >= (int)out_sz) return NULL;
-    if (mkdir(out_dir, 0700) != 0 && errno != EEXIST) return NULL;
-    if (clear_dir_files(out_dir) != 0) return NULL;
+    const char *tmpl = (lstat("/tmp/jarvisd", &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && st.st_uid == geteuid())
+        ? "/tmp/jarvisd/spotcmd-XXXXXX"
+        : "/tmp/jarvis-spotcmd-XXXXXX";
+    if (snprintf(out_dir, out_sz, "%s", tmpl) >= (int)out_sz) return NULL;
+    if (!mkdtemp(out_dir)) return NULL;
+    chmod(out_dir, 0700);
+    if (snprintf(g_tuned_temp_dir, sizeof(g_tuned_temp_dir), "%s", out_dir) < (int)sizeof(g_tuned_temp_dir)) {
+        atexit(cleanup_tuned_dir);
+    }
 
     DIR *sd = opendir(src_dir);
-    if (!sd) return NULL;
+    if (!sd) { cleanup_tuned_dir(); return NULL; }
     struct dirent *de;
     int link_ok = 1;
     while ((de = readdir(sd)) != NULL) {
@@ -435,14 +448,18 @@ static const char *prepare_tuned_model(const char *src_dir, char *out_dir, size_
         }
     }
     closedir(sd);
-    if (!link_ok) return NULL;
+    if (!link_ok) { cleanup_tuned_dir(); return NULL; }
 
     char tmp_path[1024], dst_path[1024];
     if (snprintf(tmp_path, sizeof(tmp_path), "%s/flags.txt.tmp", out_dir) >= (int)sizeof(tmp_path) ||
-        snprintf(dst_path, sizeof(dst_path), "%s/flags.txt", out_dir) >= (int)sizeof(dst_path))
+        snprintf(dst_path, sizeof(dst_path), "%s/flags.txt", out_dir) >= (int)sizeof(dst_path)) {
+        cleanup_tuned_dir();
         return NULL;
-    FILE *out = fopen(tmp_path, "wb");
-    if (!out) return NULL;
+    }
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) { cleanup_tuned_dir(); return NULL; }
+    FILE *out = fdopen(fd, "wb");
+    if (!out) { close(fd); cleanup_tuned_dir(); return NULL; }
     cur = flags_buf;
     int ends_nl = (flags_buf[nread - 1] == '\n');
     while (*cur) {

@@ -1127,7 +1127,7 @@ pub fn release_for_exit() {
     // При остановке процесса затухание может ещё идти, хотя режим уже Off.
     if let Some(panel) = &mut st.station2 { panel.release(); }
     st.restore_midi();
-    if let Some(display) = &mut st.midi.display { display.restore(); }
+    if let Some(display) = &mut st.midi.display { display.release_for_exit(); }
     // Замок не отпускаем: поток подсветки не должен успеть нарисовать ещё один кадр.
     std::mem::forget(st);
 }
@@ -1774,9 +1774,12 @@ impl St {
         if self.weather.is_some_and(|(_, until)| now >= until) {
             self.weather = None;
         }
+        let weather_cap = reading.as_ref().map_or(60.0, |r| {
+            if r.auto_ceiling < 60 { f64::from(r.auto_ceiling.max(15)) } else { 60.0 }
+        });
         let weather = self.weather.map(|(t, until)| {
             let left = until.saturating_duration_since(now).as_secs_f64();
-            let level = (60.0 * (left / 0.5).min(1.0)).round() as u8;
+            let level = (weather_cap * (left / 0.5).min(1.0)).round() as u8;
             crate::led_scene::temperature_frame(t, level)
         });
         let timer = reading.as_ref().is_some_and(|r| r.timer_elapsed.is_some());
@@ -1837,13 +1840,13 @@ impl St {
             };
             let frame = if let crate::led_face::Expression::Mode(mode) = expression && self.wave && mode != Mode::Off {
                 // У речи без свежего уровня есть своя пульсация — берём её же, что и у глазок.
-                Self::wave_frame(mode, voice.unwrap_or(self.level), self.hear, self.bright_k.clamp(0.35, 1.0), self.since.elapsed().as_secs_f64())
+                Self::wave_frame(mode, voice.unwrap_or(self.level), self.hear, self.bright_k.clamp(0.18, 1.0), self.since.elapsed().as_secs_f64())
             } else if expression == crate::led_face::Expression::Mode(Mode::Off) {
                 let beat = sound.map_or(0.0, |s| s.kick.max(s.loud * 0.6));
                 let k = self.midi.music.map_or(1.0, |l| l.brightness as f64 / 100.0);
                 self.midi.face.music_frame(since, dt, beat, k)
             } else {
-                self.midi.face.frame(expression, since, dt, voice, self.hear, self.bright_k.clamp(0.35, 1.0))
+                self.midi.face.frame(expression, since, dt, voice, self.hear, self.bright_k.clamp(0.18, 1.0))
             };
             if display.live(xfade.blend(Shown::Face, frame, clock, now), now) {
                 return true;
@@ -2045,9 +2048,12 @@ impl St {
         if volume.is_none() {
             self.vol_flash = None;
         }
-        // число громкости на дисплее: прибавили — справа, убавили — слева
+        // число громкости на дисплее: прибавили — справа, убавили — слева (ночью не слепит)
+        let vol_cap = self.read_clock().map_or(CLOCK_PCT.max(60), |r| {
+            if r.auto_ceiling < 60 { r.auto_ceiling.max(15) } else { CLOCK_PCT.max(60) }
+        });
         let volume_frame = volume.map(|(to, (_, opacity))| {
-            let level = (f64::from(CLOCK_PCT.max(60)) * opacity).round() as u8;
+            let level = (f64::from(vol_cap) * opacity).round() as u8;
             crate::led_midi::number_frame((to * 10.0).round() as u32, self.vol_dir >= 0, level)
         });
         let dt = self.midi.tick.replace(now)
@@ -2845,8 +2851,14 @@ impl St {
 
     fn ambient_dim(&mut self, now: Instant) -> f64 {
         if !self.auto_dim { return 1.0; }
-        // Во время показа датчик видит собственный свет панели Станции 2.
+        // Во время показа датчик видит собственный свет панели Станции 2 или верхнего кольца Миди.
         if self.station2.as_ref().is_some_and(|panel| panel.active()) { return self.dim; }
+        if self.midi.ring.is_some()
+            && (self.active() || self.lamp.is_some())
+            && self.ambient.has_sample()
+        {
+            return self.dim;
+        }
         if self.ambient.calibrated() {
             // Пользователь сам задал 1 % и 100 % по своей комнате: платформенные
             // нижние пороги (Миди, панель Станции 2) калибровку не перекрывают.
@@ -3387,7 +3399,7 @@ impl Leds {
                             if let Some(mini1) = &mut st.mini1 { mini1.release(); }
                             if let Some(panel) = &mut st.station2 { panel.release(); }
                             if let Some(screen) = &mut st.station3 { screen.clear(); }
-                            if let Some(display) = &mut st.midi.display { display.restore(); }
+                            if let Some(display) = &mut st.midi.display { display.release_for_exit(); }
                             break;
                         }
                         if st.rear.update(Instant::now()) {

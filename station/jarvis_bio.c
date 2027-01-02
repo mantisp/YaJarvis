@@ -571,15 +571,21 @@ static int run_bio_pipeline(const char *bio_dir, bio_model_t *model, const int16
     /* По ECAPA frontend config: чанки по 20 кадров ([1, 20, 80] -> [1, 20, 128]), затем head([1, T, 128] -> [1, 512]). */
     const void *in0 = tf_in_tensor(body.interp, 0);
     int chunk_frames = (tf_t_ndims(in0) >= 2 && tf_t_dim(in0, 1) > 0) ? tf_t_dim(in0, 1) : 20;
-    int n_chunks = frames / chunk_frames;
-    if (n_chunks < 1) n_chunks = 1;
-    if (n_chunks * chunk_frames > 300) n_chunks = 300 / chunk_frames;
-    int total_body_frames = n_chunks * chunk_frames;
-
     const void *bo_proto = tf_out_tensor(body.interp, 0);
     int mid_dim = (tf_t_ndims(bo_proto) >= 1 && tf_t_dim(bo_proto, tf_t_ndims(bo_proto) - 1) > 0)
                       ? tf_t_dim(bo_proto, tf_t_ndims(bo_proto) - 1)
                       : 128;
+    if (chunk_frames < 1 || chunk_frames > 300 || mid_dim < 1 || mid_dim > 4096 ||
+        tf_t_type(in0) != 1 || tf_t_type(bo_proto) != 1) {
+        free(feats);
+        tf_bundle_free(&body);
+        tf_bundle_free(&head);
+        return -3;
+    }
+    int n_chunks = frames / chunk_frames;
+    if (n_chunks < 1) n_chunks = 1;
+    if (n_chunks > 300 / chunk_frames) n_chunks = 300 / chunk_frames;
+    int total_body_frames = n_chunks * chunk_frames;
     float *mid_all = calloc((size_t)total_body_frames * (size_t)mid_dim, sizeof(float));
     float *chunk_in = calloc((size_t)chunk_frames * 80, sizeof(float));
     float *chunk_out = calloc((size_t)chunk_frames * (size_t)mid_dim, sizeof(float));
@@ -663,6 +669,10 @@ static int run_bio_pipeline(const char *bio_dir, bio_model_t *model, const int16
 
     const void *head_out = tf_out_tensor(head.interp, 0);
     size_t emb_bytes = tf_t_bytes(head_out);
+    if (tf_t_type(head_out) != 1 || emb_bytes == 0 || (emb_bytes % sizeof(float)) != 0 || emb_bytes > 65536) {
+        tf_bundle_free(&head);
+        return -6;
+    }
     size_t emb_dim = emb_bytes / sizeof(float);
     float *emb = calloc(emb_dim, sizeof(float));
     if (!emb || tf_t_copy_out(head_out, emb, emb_bytes) != 0) {
@@ -736,6 +746,11 @@ static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t 
 
     TfTensor ci = tf_in_tensor(ca.interp, 0);
     size_t cbytes = tf_t_bytes(ci);
+    if (tf_t_type(ci) != 1 || cbytes == 0 || (cbytes % sizeof(float)) != 0 || cbytes > (16u * 1024u * 1024u)) {
+        free(fv); free(fr);
+        tf_bundle_free(&ca);
+        return -2;
+    }
     size_t cfloats = cbytes / sizeof(float);
     float *buf = calloc(cfloats, sizeof(float));
     if (!buf) {

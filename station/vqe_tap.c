@@ -32,6 +32,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -136,7 +137,7 @@ static void unlock_alsa(void) {
 
 static void append_path_line(const char *path, const char *line, size_t len) {
     if (!path || !path[0] || !line || !len) return;
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     ssize_t written = write(fd, line, len);
     (void)written;
@@ -190,10 +191,13 @@ static void resolve_alsa_syms(void) {
             real_get_format = (alsa_get_int_fn)alsa_sym("snd_pcm_hw_params_get_format", "ALSA_0.9.0rc4");
             real_get_rate = (alsa_get_rate_fn)alsa_sym("snd_pcm_hw_params_get_rate", "ALSA_0.9.0rc4");
             real_get_access = (alsa_get_int_fn)alsa_sym("snd_pcm_hw_params_get_access", "ALSA_0.9.0rc4");
-            __atomic_store_n(&alsa_syms_state, 2, __ATOMIC_RELEASE);
+            /* Не защёлкиваем состояние 2, если libasound.so.2 ещё не загружена (ленивый dlopen). */
+            int next_state = real_pcm_open ? 2 : 0;
+            __atomic_store_n(&alsa_syms_state, next_state, __ATOMIC_RELEASE);
             return;
         }
         if (expected == 2) return;
+        sched_yield();
     }
 }
 
@@ -478,9 +482,13 @@ static void send_multi(void *engine, const float *main_ch, size_t n) {
     enum { IDLE_FRAMES = 100 };
     if (multi_sock < 0) return;
     /* Три канала слушают не всегда. Адресата нет — две-три секунды не трогаем прошивку зря. */
-    if (idle > 0) { idle--; return; }
+    int cur_idle = __atomic_load_n(&idle, __ATOMIC_RELAXED);
+    if (cur_idle > 0) {
+        __atomic_compare_exchange_n(&idle, &cur_idle, cur_idle - 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        return;
+    }
     if (access(multi_dest.sun_path, F_OK) != 0) {
-        idle = IDLE_FRAMES;
+        __atomic_store_n(&idle, IDLE_FRAMES, __ATOMIC_RELAXED);
         return;
     }
     const float *bnr = extra_channel(engine, 8, n, &no_bnr);
@@ -498,7 +506,7 @@ static void send_multi(void *engine, const float *main_ch, size_t n) {
         }
         if (sendto(multi_sock, pkt, c * 3 * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
                    (const struct sockaddr *)&multi_dest, multi_dest_len) < 0 && (errno == ENOENT || errno == ECONNREFUSED)) {
-            idle = IDLE_FRAMES;
+            __atomic_store_n(&idle, IDLE_FRAMES, __ATOMIC_RELAXED);
             return;
         }
         off += c;
