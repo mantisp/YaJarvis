@@ -1994,9 +1994,15 @@ impl Tools {
                             Ok(())
                         });
                     }
-                    crate::bluetooth::enable_pairing(name.as_deref()).unwrap_or_else(|e| format!("Bluetooth: {e}"))
+                    tokio::task::spawn_blocking(move || crate::bluetooth::enable_pairing(name.as_deref()))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                        .unwrap_or_else(|e| format!("Bluetooth: {e}"))
                 }
-                "off" => crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}")),
+                "off" => tokio::task::spawn_blocking(crate::bluetooth::disable)
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                    .unwrap_or_else(|e| format!("Bluetooth: {e}")),
                 "status" => crate::bluetooth::status_reply().await,
                 _ => "Неизвестное действие bluetooth.".into(),
             };

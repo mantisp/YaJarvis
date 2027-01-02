@@ -48,42 +48,48 @@ impl Cloud {
         let key = params["key"].as_str().ok_or("Нет API-ключа")?;
         let network = (self.services)("network".into(), Value::Null).await?;
         let session = params.get("session").filter(|value| !value.is_null());
-        let mut socket = self.provider.socket_for(key, &network, session).await?;
+        let socket = self.provider.socket_for(key, &network, session).await?;
+        let (mut ws_tx, mut ws_rx) = socket.split();
         let (send, mut outgoing) = mpsc::channel::<Value>(8);
         let (incoming, received) = mpsc::channel(12);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let incoming_w = incoming.clone();
         let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    value = outgoing.recv() => {
-                        let Some(value) = value else { break };
-                        if socket.send(value.to_string().into()).await.is_err() {
-                            let _ = incoming.send(Err("Обрыв голосового соединения".into())).await;
-                            break;
-                        }
+            let writer = async move {
+                while let Some(value) = outgoing.recv().await {
+                    if ws_tx.send(value.to_string().into()).await.is_err() {
+                        let _ = incoming_w.try_send(Err("Обрыв голосового соединения".into()));
+                        break;
                     }
-                    message = socket.next() => match message {
-                        Some(Ok(Message::Close(frame))) => {
+                }
+            };
+            let reader = async move {
+                while let Some(message) = ws_rx.next().await {
+                    match message {
+                        Ok(Message::Close(frame)) => {
                             let (code, reason) = frame
                                 .map(|f| (u16::from(f.code), f.reason.to_string()))
                                 .unwrap_or((1000, String::new()));
                             let _ = incoming.send(Ok(json!({"close":reason,"code":code}))).await;
                             break;
                         }
-                        Some(Ok(message)) if message.is_text() || message.is_binary() => {
+                        Ok(message) if message.is_text() || message.is_binary() => {
                             let event = serde_json::from_slice::<Value>(&message.into_data())
                                 .map(|event| json!({"event":event}))
                                 .map_err(|_| "Неверное голосовое событие".into());
                             if incoming.send(event).await.is_err() { break }
                         }
-                        Some(Ok(_)) => {}
-                        Some(Err(_)) => {
+                        Ok(_) => {}
+                        Err(_) => {
                             let _ = incoming.send(Err("Обрыв голосового соединения".into())).await;
                             break;
                         }
-                        None => break,
                     }
                 }
+            };
+            tokio::select! {
+                _ = writer => {}
+                _ = reader => {}
             }
         }).abort_handle();
         let live = Arc::new(Live {
