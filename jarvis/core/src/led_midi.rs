@@ -1841,10 +1841,13 @@ pub(crate) mod tests {
         // При возврате управления Алисе (таймер Алисы) восстанавливаем её последний ток [6, 6].
         d.balance(true, t0 + Duration::from_millis(12_500));
         assert_eq!(both(), [6, 6]);
-        // При завершении процесса restore() также возвращает сохранённый ток прошивки.
+        // Обычный restore() при окончании клипа/смене режима НЕ роняет аппаратный ток [255, 255],
+        // чтобы не вызывать скачок яркости 255 -> 6 -> 255; возврат тока делает release_for_exit().
         d.balance(false, t0 + Duration::from_millis(12_600));
         assert_eq!(both(), [255, 255]);
         d.restore();
+        assert_eq!(both(), [255, 255]);
+        d.release_for_exit();
         assert_eq!(both(), [6, 6]);
         fs::remove_dir_all(dir).unwrap();
     }
